@@ -11,19 +11,28 @@
 # plumbing without a display: the former on GLFW's null platform, the latter on
 # an ImGui context whose backends are never initialised. They run anywhere.
 
-# The null platform (GLFW_PLATFORM_NULL, glfwGetPlatform(),
-# glfwPlatformSupported()) is GLFW 3.4. The library itself still builds against
-# 3.3 — that is what Ubuntu 24.04 ships and what the install-mode consumer job
-# uses — so requiring 3.4 at the top level would break that path. Fail here
-# instead, only when the tests are actually enabled against an older
-# find_package()d GLFW, rather than as a compile error deep inside
-# test_window.cpp. The vendored submodule is 3.5.1, so glfw3_VERSION is unset
-# there and the check is skipped.
+# Both test programs need GLFW 3.4, the release that introduced runtime
+# platform selection: test_window.cpp runs on the null platform, and
+# test_swapchain_recreation.cpp picks and queries the platform at run time
+# (GLFW_PLATFORM init hint, glfwPlatformSupported(), glfwGetPlatform()). The
+# library itself still builds against 3.3 — that is what Ubuntu 24.04 ships and
+# what the install-mode consumer job uses — so requiring 3.4 at the top level
+# would break that path. Fail here instead, only when the tests are actually
+# enabled against an older find_package()d GLFW, rather than with compile
+# errors deep inside those two files. The check covers this whole directory, so
+# keep it ahead of both targets. The vendored submodule is 3.5.1 and is not
+# found through find_package(), so glfw3_VERSION is unset there and the check
+# is skipped.
 if(DEFINED glfw3_VERSION AND glfw3_VERSION VERSION_LESS 3.4)
   message(FATAL_ERROR
-    "The VulkanWindow tests need GLFW >= 3.4 (found ${glfw3_VERSION}): "
-    "test_window.cpp uses the null platform. Build against deps/GLFW, or "
-    "configure with -DVULKANWINDOW_BUILD_TESTS=OFF.")
+    "The VulkanWindow tests need GLFW >= 3.4, but found ${glfw3_VERSION} "
+    "(glfw3_DIR=${glfw3_DIR}): test_window.cpp and "
+    "test_swapchain_recreation.cpp use GLFW 3.4's runtime platform "
+    "selection. Point glfw3_DIR at a GLFW >= 3.4 package (it is cached, so "
+    "changing CMAKE_PREFIX_PATH alone keeps finding this one), use the "
+    "bundled deps/GLFW (-DVULKANWINDOW_INSTALL=OFF, with no glfw target "
+    "supplied by a parent project), or configure with "
+    "-DVULKANWINDOW_BUILD_TESTS=OFF.")
 endif()
 
 include(FetchContent)

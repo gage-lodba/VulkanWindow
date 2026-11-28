@@ -141,8 +141,8 @@ endif()
 # GLFW isn't already a target *and* the values aren't already cached.
 #
 # The package is deliberately not version-gated: the library builds against the
-# 3.3.10 that Ubuntu 24.04 ships, and only the null-platform window tests need
-# 3.4 (tests/CMakeLists.txt enforces that where it matters).
+# 3.3.10 that Ubuntu 24.04 ships, and only the tests need 3.4
+# (tests/CMakeLists.txt enforces that when they are built).
 if(VULKANWINDOW_INSTALL)
   if(NOT TARGET glfw)
     find_package(glfw3 CONFIG REQUIRED)
