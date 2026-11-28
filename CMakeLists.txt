@@ -140,14 +140,12 @@ endif()
 # we use the submodule. We only seed our preferred GLFW cache defaults when
 # GLFW isn't already a target *and* the values aren't already cached.
 #
-# 3.4 is the floor: the null-platform window tests use GLFW_PLATFORM_NULL,
-# glfwGetPlatform() and glfwPlatformSupported(), all introduced there, and the
-# library's own sources are written against the vendored 3.5.1. An unversioned
-# find_package() would accept a 3.3 package and fail only when the tests are
-# switched on.
+# The package is deliberately not version-gated: the library builds against the
+# 3.3.10 that Ubuntu 24.04 ships, and only the null-platform window tests need
+# 3.4 (tests/CMakeLists.txt enforces that where it matters).
 if(VULKANWINDOW_INSTALL)
   if(NOT TARGET glfw)
-    find_package(glfw3 3.4 CONFIG REQUIRED)
+    find_package(glfw3 CONFIG REQUIRED)
   endif()
 elseif(NOT TARGET glfw)
   set(GLFW_BUILD_DOCS OFF CACHE BOOL "")

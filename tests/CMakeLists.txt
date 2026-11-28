@@ -10,6 +10,22 @@
 # test_window.cpp and test_imgui_manager.cpp exercise the window and ImGui
 # plumbing without a display: the former on GLFW's null platform, the latter on
 # an ImGui context whose backends are never initialised. They run anywhere.
+
+# The null platform (GLFW_PLATFORM_NULL, glfwGetPlatform(),
+# glfwPlatformSupported()) is GLFW 3.4. The library itself still builds against
+# 3.3 — that is what Ubuntu 24.04 ships and what the install-mode consumer job
+# uses — so requiring 3.4 at the top level would break that path. Fail here
+# instead, only when the tests are actually enabled against an older
+# find_package()d GLFW, rather than as a compile error deep inside
+# test_window.cpp. The vendored submodule is 3.5.1, so glfw3_VERSION is unset
+# there and the check is skipped.
+if(DEFINED glfw3_VERSION AND glfw3_VERSION VERSION_LESS 3.4)
+  message(FATAL_ERROR
+    "The VulkanWindow tests need GLFW >= 3.4 (found ${glfw3_VERSION}): "
+    "test_window.cpp uses the null platform. Build against deps/GLFW, or "
+    "configure with -DVULKANWINDOW_BUILD_TESTS=OFF.")
+endif()
+
 include(FetchContent)
 FetchContent_Declare(
   doctest
