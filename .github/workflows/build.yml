@@ -43,6 +43,24 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Runner images.
+#
+# The Linux jobs are pinned to ubuntu-24.04 rather than ubuntu-latest because
+# several gates below depend on what that image ships: the clang-format-18
+# package (formatting is version-specific), clang-tidy 18, the libvulkan-dev
+# 1.3.275 headers, a lavapipe whose quirks the tests document, and a
+# libglfw3-dev that carries a CMake config package. When ubuntu-latest moves to
+# the next LTS those would all change at once, on a day nobody touched this
+# repository. Bump the pin deliberately, in a PR that fixes whatever moves.
+#
+# windows-latest and macos-latest stay unpinned: those jobs install a rolling
+# toolchain anyway (the "latest" Vulkan SDK, Homebrew), so pinning the image
+# would not make them reproducible. Nothing in them depends on an exact version
+# of that toolchain.
+#
+# Third-party actions are pinned to full commit SHAs (the trailing comment names
+# the release): a tag can be moved, a SHA cannot, and the release job runs with
+# contents: write.
 jobs:
   windows:
     runs-on: windows-latest
@@ -51,7 +69,7 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           submodules: recursive
 
@@ -66,10 +84,13 @@ jobs:
 
       - name: Cache Vulkan SDK
         id: cache-vulkan-sdk
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: C:\VulkanSDK\${{ steps.vksdk.outputs.version }}
-          key: vulkan-sdk-windows-${{ steps.vksdk.outputs.version }}
+          # "-rt1": the cached directory also carries a copy of the Vulkan
+          # loader (see the install step). Bump the suffix whenever what is
+          # stored alongside the SDK changes, so stale caches are not reused.
+          key: vulkan-sdk-windows-${{ steps.vksdk.outputs.version }}-rt1
 
       - name: Install Vulkan SDK
         if: steps.cache-vulkan-sdk.outputs.cache-hit != 'true'
@@ -78,9 +99,35 @@ jobs:
           Start-BitsTransfer -Source https://sdk.lunarg.com/sdk/download/latest/windows/vulkan_sdk.exe -Destination vulkan_sdk.exe
           .\vulkan_sdk.exe --accept-licenses --default-answer --confirm-command install
 
+          # The unit-test binary links the Vulkan loader and cannot even start
+          # without vulkan-1.dll. The installer puts the loader in System32, but
+          # the installer only runs on a cache miss — a restored SDK directory
+          # brings no loader with it. Keep a copy inside the cached directory so
+          # every run can put it on PATH (see "Run unit tests").
+          #
+          # Best-effort on purpose: failing to stash the loader must not fail
+          # the build job. It only means the tests are compiled but not run,
+          # which the "Run unit tests" step then reports as a warning.
+          $loader = Join-Path $env:SystemRoot 'System32\vulkan-1.dll'
+          try {
+            if (-not (Test-Path $loader)) { throw "$loader does not exist" }
+            $runtime = Join-Path $env:VULKAN_SDK 'runtime'
+            New-Item -ItemType Directory -Force $runtime -ErrorAction Stop | Out-Null
+            Copy-Item $loader $runtime -ErrorAction Stop
+            Write-Output "Vulkan loader copied to $runtime"
+          } catch {
+            Write-Output "::warning::could not keep a copy of the Vulkan loader ($_); the unit tests will be built but not run"
+          }
+
       - name: Configure
+        # Tests are built here as well as on Linux: this is the only job that
+        # compiles (and, loader permitting, runs) the Windows-specific code —
+        # the %LOCALAPPDATA% cache directory, the _commit()-based file sync and
+        # the replace-on-rename the pipeline-cache store relies on — and the
+        # _WIN32 branches of the tests themselves. doctest is fetched via
+        # FetchContent.
         shell: pwsh
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DVULKANWINDOW_BUILD_TESTS=ON
 
       - name: Build
         run: cmake --build build --config Release
@@ -98,20 +145,47 @@ jobs:
         shell: pwsh
         run: bash .github/scripts/verify-examples-built-windows.sh build
 
+      - name: Run unit tests
+        # The runner has no Vulkan driver, so the GPU-resource tests skip
+        # themselves (the fixture cannot create an instance); what runs is the
+        # pure logic and the filesystem code, which is the part that differs on
+        # Windows. The GPU paths are covered by the linux job under lavapipe.
+        #
+        # doctest-summary.sh enforces the same floor as on Linux: a skipped
+        # GPU test still counts as a passing case, so the count is identical.
+        shell: pwsh
+        run: |
+          $runtime = Join-Path $env:VULKAN_SDK 'runtime'
+          if (Test-Path (Join-Path $runtime 'vulkan-1.dll')) {
+            $env:PATH = "$runtime;$env:PATH"
+          }
+          where.exe vulkan-1.dll
+          if ($LASTEXITCODE -ne 0) {
+            # Reported, not hidden: without the loader the test binary cannot
+            # start, which says nothing about the tests themselves.
+            Write-Output "::warning::vulkan-1.dll is not available on this runner; the unit tests were built but not run"
+            exit 0
+          }
+
+          ctest --test-dir build -C Release --output-on-failure -V 2>&1 | Tee-Object -FilePath ctest.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          bash .github/scripts/doctest-summary.sh ctest.log 116
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-latest
           path: build/Release/VulkanWindow.exe
 
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Guards against a hang burning the 6-hour default. Generous:
     # apt + ccache restore + full build, tests, format and tidy.
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           submodules: recursive
 
@@ -169,8 +243,16 @@ jobs:
           shellcheck --version
           shellcheck -S warning .github/scripts/*.sh
 
+      - name: Self-test the best-practices log classifier
+        # check-best-practices-output.sh decides whether the best-practices gate
+        # in the smoke job passes, by sorting validator output into "known" and
+        # "foreign". It carries fixtures for both; run them here so a change
+        # that makes the classifier accept everything (or reject the known
+        # classes) fails in seconds, rather than silently loosening that gate.
+        run: bash .github/scripts/check-best-practices-output.sh --self-test
+
       - name: ccache
-        uses: hendrikmuhs/ccache-action@v1.2.23
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03 # v1.2.23
         with:
           key: ${{ github.job }}
 
@@ -219,7 +301,9 @@ jobs:
         #
         # MIN_TEST_CASES is a floor, not an exact count: pinning the exact number
         # makes every honest test addition a red build, and a guard that cries
-        # wolf gets rubber-stamped. Raise it when you add tests.
+        # wolf gets rubber-stamped. Raise it when you add tests — keep it at
+        # the current total, so that losing even the smallest test file (four
+        # cases) trips it. A floor left far below the total protects nothing.
         run: |
           set -euo pipefail
 
@@ -249,7 +333,7 @@ jobs:
             exit 1
           fi
 
-          bash .github/scripts/doctest-summary.sh ctest.log 75
+          bash .github/scripts/doctest-summary.sh ctest.log 116
 
       - name: Verify examples built
         # glslc is installed, so the example targets MUST exist. If they don't,
@@ -269,28 +353,29 @@ jobs:
             "$(pwd)/source/.*\.(cpp|h)$"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ubuntu-latest
           path: build/VulkanWindow
 
   install-check:
     name: Install + find_package consumer
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Guards against a hang burning the 6-hour default. Generous: apt, a library
     # build, an install, and the consumer's own configure + build.
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           submodules: recursive
 
       - name: Install deps
         # This is the only job that configures with -DVULKANWINDOW_INSTALL=ON,
         # and that path resolves glfw3 / VulkanMemoryAllocator through
-        # find_package instead of the vendored submodules (CMakeLists.txt:65-86),
-        # so both config packages must be findable before the library is
+        # find_package instead of the vendored submodules (the two
+        # `if(VULKANWINDOW_INSTALL)` blocks near the top of CMakeLists.txt), so
+        # both config packages must be findable before the library is
         # configured.
         #
         # glfw3: apt's libglfw3-dev ships glfw3Config.cmake on ubuntu-latest
@@ -337,7 +422,7 @@ jobs:
       - name: ccache
         # Same convention as the linux and smoke jobs. Only the library build is
         # compiled here, so this mostly keeps the job cheap on repeat runs.
-        uses: hendrikmuhs/ccache-action@v1.2.23
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03 # v1.2.23
         with:
           key: ${{ github.job }}
 
@@ -391,14 +476,14 @@ jobs:
 
   smoke:
     name: Smoke test (lavapipe + validation)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Guards against a hang burning the 6-hour default. Generous: two Debug
     # builds (normal smoke + best-practices), plus 120/40-frame runs under
     # lavapipe, ctest-style validation checks and the recreation binary.
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           submodules: recursive
 
@@ -417,7 +502,7 @@ jobs:
             libwayland-dev libwayland-bin wayland-protocols
 
       - name: ccache
-        uses: hendrikmuhs/ccache-action@v1.2.23
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03 # v1.2.23
         with:
           key: ${{ github.job }}
 
@@ -444,8 +529,8 @@ jobs:
         # demo, both examples, and the swapchain-recreation regression test —
         # the examples exercise the consumer-facing buffer / texture /
         # descriptor / pipeline paths the demo doesn't, and the recreation test
-        # covers a runtime present-mode switch (the B1 crash: rebuilt ImGui
-        # manager whose backends were never re-initialised).
+        # covers resizes and runtime present-mode switches: the ImGui context
+        # (and a texture registered before run()) must survive every rebuild.
         run: |
           set -euo pipefail
 
@@ -489,8 +574,9 @@ jobs:
           run_smoke ./build-debug/VulkanWindow 120
           run_smoke ./build-debug/examples/triangle/VulkanWindowTriangle 120
           run_smoke ./build-debug/examples/textured_quad/VulkanWindowTexturedQuad 120
-          # Present-mode-switch regression: switches at frames 10/20/30, asserts
-          # the ImGui-context-rebuild flags, prints its success marker.
+          # Swap-chain-recreation regression: resizes at frames 5/15, present-mode
+          # switches at 10/20/30; asserts the rebuild flags and that ImGui state
+          # survives, then prints its success marker.
           run_smoke ./build-debug/tests/VulkanWindowSwapchainRecreation 40 "recreation smoke OK"
           echo "Smoke test passed: demo + 2 examples + swapchain-recreation regression, validation active, no errors."
 
@@ -579,13 +665,13 @@ jobs:
 
   sanitizers:
     name: Sanitizers (ASan + UBSan)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Guards against a hang burning the 6-hour default. Generous: a second Debug
     # build plus the unit-test suite under ASan+UBSan (lavapipe is slow).
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           submodules: recursive
 
@@ -603,7 +689,7 @@ jobs:
             libwayland-dev libwayland-bin wayland-protocols
 
       - name: ccache
-        uses: hendrikmuhs/ccache-action@v1.2.23
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03 # v1.2.23
         with:
           key: ${{ github.job }}
 
@@ -652,7 +738,7 @@ jobs:
             exit 1
           fi
 
-          bash .github/scripts/doctest-summary.sh sanitizer-ctest.log 75
+          bash .github/scripts/doctest-summary.sh sanitizer-ctest.log 116
 
   macos:
     name: Build (macOS / MoltenVK)
@@ -662,7 +748,7 @@ jobs:
     timeout-minutes: 40
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           submodules: recursive
 
@@ -702,7 +788,7 @@ jobs:
         run: bash .github/scripts/verify-examples-built.sh build
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos-latest
           path: build/VulkanWindow
@@ -715,7 +801,7 @@ jobs:
     timeout-minutes: 40
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           submodules: recursive
 
@@ -797,6 +883,23 @@ jobs:
 
           export VULKANWINDOW_VALIDATION_ABORT=1
 
+          # Unit tests. The suite is built in this job anyway (for the
+          # recreation binary below); running it here is what executes the
+          # macOS-specific code — the ~/Library/Caches cache directory and the
+          # POSIX file/directory sync behind the pipeline-cache store — which
+          # the linux job cannot reach.
+          #
+          # The GPU-resource tests are deliberately made to skip here (the ICD
+          # variables point at nothing for this one command, so the fixture
+          # cannot create an instance): they are covered under lavapipe on
+          # Linux, and their exact expectations have never been established
+          # against MoltenVK. The smoke runs below exercise the real GPU path
+          # on MoltenVK. A skipped GPU test still counts as a passing case, so
+          # doctest-summary.sh enforces the same floor as on Linux.
+          VK_ICD_FILENAMES=/nonexistent VK_DRIVER_FILES=/nonexistent \
+            ctest --test-dir build-debug --output-on-failure -V 2>&1 | tee ctest.log
+          bash .github/scripts/doctest-summary.sh ctest.log 116
+
           # run_smoke <binary> <frames> [required output marker]
           run_smoke() {
             local bin="$1" frames="$2" marker="${3:-}"
@@ -822,8 +925,9 @@ jobs:
           run_smoke ./build-debug/VulkanWindow 120
           run_smoke ./build-debug/examples/triangle/VulkanWindowTriangle 120
           run_smoke ./build-debug/examples/textured_quad/VulkanWindowTexturedQuad 120
-          # Present-mode-switch regression: switches at frames 10/20/30, asserts
-          # the ImGui-context-rebuild flags, prints its success marker.
+          # Swap-chain-recreation regression: resizes at frames 5/15, present-mode
+          # switches at 10/20/30; asserts the rebuild flags and that ImGui state
+          # survives, then prints its success marker.
           run_smoke ./build-debug/tests/VulkanWindowSwapchainRecreation 40 "recreation smoke OK"
           echo "macOS smoke passed: demo + 2 examples + swapchain-recreation regression, validation active, no errors."
 
@@ -832,7 +936,7 @@ jobs:
     # Only publish a Release when a v* tag is pushed — not on every commit to
     # main. Pull-request builds also skip this job.
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Guards against a hang burning the 6-hour default. Generous:
     # Artifact download, asset staging and upload.
     timeout-minutes: 15
@@ -841,10 +945,10 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
 
       - name: Stage release assets
         # Two jobs on the downloaded artifacts, both in
@@ -886,7 +990,7 @@ jobs:
           echo "OK: ${GITHUB_REF_NAME} matches PROJECT_VERSION ${PROJECT_VERSION}"
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}

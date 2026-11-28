@@ -36,3 +36,19 @@ enum class SurfaceFormatPreference {
   /// sRGB values through `vkutil::srgbToLinear` yourself.
   Srgb,
 };
+
+/// Whether the Khronos validation layer (with synchronization validation) is
+/// requested for the Vulkan instance. Chosen once at construction.
+enum class ValidationMode {
+  /// Follow the environment, then the build. `VULKANWINDOW_VALIDATION` wins
+  /// when it is set to a non-empty value (`0` disables, anything else
+  /// enables); otherwise validation is on when the library itself was compiled
+  /// without `NDEBUG` (a Debug build) and off in Release.
+  Default,
+  /// Always request validation, even from a Release build of the library. If
+  /// the layer is not installed a warning is printed and the app continues
+  /// without it.
+  Enabled,
+  /// Never request validation, regardless of the build or the environment.
+  Disabled,
+};

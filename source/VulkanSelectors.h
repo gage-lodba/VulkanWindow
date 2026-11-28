@@ -22,8 +22,9 @@ namespace vkutil {
 
 /// Pick a surface format for the requested encoding: prefers 32-bit BGRA then
 /// RGBA in the requested UNORM/sRGB encoding, all in the sRGB-nonlinear colour
-/// space; falls back to the first available format. `available` must be
-/// non-empty (the caller guarantees the surface exposes at least one format).
+/// space; falls back to the first available format. Throws
+/// std::invalid_argument when `available` is empty — a surface that exposes no
+/// format at all (e.g. a failed surface query) cannot back a swap-chain.
 [[nodiscard]] auto chooseSwapSurfaceFormat(
     const std::vector<VkSurfaceFormatKHR> &available,
     SurfaceFormatPreference preference) -> VkSurfaceFormatKHR;

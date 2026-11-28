@@ -18,12 +18,12 @@ missing `+x` would fail the job for the wrong reason.
 
 | Script | Used by | Purpose |
 | --- | --- | --- |
-| `doctest-summary.sh` | linux | Assert the test suite actually ran: parse the doctest summary, reject any failing case, and enforce a floor on the number of passing cases. |
+| `doctest-summary.sh` | linux, sanitizers, windows, macos-smoke | Assert the test suite actually ran: parse the doctest summary, reject any failing case, and enforce a floor on the number of passing cases. |
 | `verify-examples-built.sh` | linux, macos | Assert the example executables exist (`build/examples/<name>/<name>`). `glslc` being absent makes `examples/CMakeLists.txt` `return()` early, silently producing a build with no examples. |
 | `verify-examples-built-windows.sh` | windows | The same guard for the multi-config layout (`build/examples/<name>/Release/<name>.exe`), split out because that job runs PowerShell. Plain POSIX `sh`, so it needs no execute bit. |
 | `stage-release-assets.sh` | release | Rename the macOS binary (asset names collide by basename) and restore the execute bit that `upload-artifact` strips. |
-| `verify-install-consumer.sh` | install-check | Assert the installed/exported package: the published header set is exactly the contract list (implementation headers absent), the package config files and one library per exported target are installed, and a generated `find_package(VulkanWindow CONFIG REQUIRED)` consumer configures, links, builds and runs. |
-| `check-best-practices-output.sh` | smoke (best-practices gate) | Validate a best-practices-run validation log: fail on any `Validation Error` and on any `Validation layer:` record outside the four narrowly-scoped known classes — (1) vendored-ImGui small dedicated-allocation warnings at bind and allocate time (including the layer's duplicate-message-limit note line), (2) the expected `VK_SUBOPTIMAL_KHR` resize-present warnings from the resize-exercising recreation test (handled by immediate swap-chain recreation), (3) debug-build validation-enablement extension warnings (`VK_EXT_debug_utils`/`VK_EXT_validation_features` special-use/deprecated), and (4) the intentional per-buffer command-pool reset performance hint. Has a `--self-test` mode that exercises clean/allowlisted/newer-layer-classes/foreign-warning/error fixtures, including a lookalike present warning that must still fail. |
+| `verify-install-consumer.sh` | install-check | Assert the installed/exported package: the published header set is exactly the contract list (implementation headers absent), the package config files and one library per exported target are installed (the bundled Dear ImGui archive as `VulkanWindow_imgui`, never a generic `libimgui`), the bundled Dear ImGui headers are the core headers plus exactly the GLFW/Vulkan backends and `imgui_stdlib.h`, and a generated `find_package(VulkanWindow CONFIG REQUIRED)` consumer configures, links, builds and runs. |
+| `check-best-practices-output.sh` | smoke (best-practices gate); linux (`--self-test`) | Validate a best-practices-run validation log: fail on any `Validation Error` and on any `Validation layer:` record outside the four narrowly-scoped known classes — (1) vendored-ImGui small dedicated-allocation warnings at bind and allocate time (including the layer's duplicate-message-limit note line), (2) the expected `VK_SUBOPTIMAL_KHR` resize-present warnings from the resize-exercising recreation test (handled by immediate swap-chain recreation), (3) debug-build validation-enablement extension warnings (`VK_EXT_debug_utils`/`VK_EXT_validation_features` special-use/deprecated), and (4) the intentional per-buffer command-pool reset performance hint. Has a `--self-test` mode that exercises clean/allowlisted/newer-layer-classes/foreign-warning/error fixtures, including a lookalike present warning that must still fail. |
 
 ## Testing a change here
 
@@ -44,9 +44,12 @@ printf '1: [doctest] test cases:  59 |  55 passed | 4 failed | 0 skipped\n' > /t
 bash .github/scripts/doctest-summary.sh /tmp/ctest.log 55   # exits 1
 ```
 
-When you add tests, raise the floor passed to `doctest-summary.sh` in the linux
-job. It is a floor rather than an exact count so that honest test additions do
-not turn the build red.
+When you add tests, raise the floor passed to `doctest-summary.sh` — in every
+job that calls it (linux, sanitizers, windows, macos-smoke). It is a floor
+rather than an exact count so that honest test additions do not turn the build
+red, but keep it at the current total: the smallest test file has only a
+handful of cases, and a floor left well below the total would not notice it
+going missing.
 
 `verify-install-consumer.sh` is exercised the same way, against a real prefix:
 point it at an install prefix (`cmake --install` output) and any scratch
@@ -66,7 +69,9 @@ install surface is a contract, not a glob.
 
 `check-best-practices-output.sh` carries its own fixtures: run
 `bash .github/scripts/check-best-practices-output.sh --self-test` to exercise the
-pass/fail classifier without a Vulkan device. To check a real log, run a
+pass/fail classifier without a Vulkan device. The linux job runs that self-test
+on every build, so a change that loosens (or breaks) the classifier is caught
+before it can silently weaken the best-practices gate. To check a real log, run a
 `VULKANWINDOW_BEST_PRACTICES=ON` Debug binary with
 `VULKANWINDOW_VALIDATION_ABORT=1`, capture stdout+stderr, then pass the log path
 to the script. The allowlist is deliberately narrow: the vendored-ImGui small

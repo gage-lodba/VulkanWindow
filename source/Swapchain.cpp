@@ -127,9 +127,21 @@ void Swapchain::createSwapchain(PresentMode preferred) {
   SwapChainSupportDetails support =
       querySwapChainSupport(ctx.physicalDevice, ctx.surface);
 
+  // querySwapChainSupport reports a failed surface query as empty lists (it
+  // carries no VkResult). The initial swap chain cannot get here in that state
+  // — device selection already required both lists to be non-empty — but a
+  // rebuild can: a surface or device lost mid-run fails the queries. Choosing
+  // from an empty list is a contract violation of the selectors, so stop with
+  // an actionable error instead.
+  if (support.formats.empty() || support.presentModes.empty()) {
+    throw std::runtime_error(
+        "Cannot create a swap chain: the surface reports no formats or "
+        "present modes (surface or device lost?)");
+  }
+
   VkSurfaceFormatKHR surfaceFormat =
       vkutil::chooseSwapSurfaceFormat(support.formats, formatPreference);
-  VkPresentModeKHR presentMode =
+  VkPresentModeKHR chosenPresentMode =
       vkutil::chooseSwapPresentMode(support.presentModes, preferred);
   VkExtent2D chosenExtent = chooseSwapExtent(support.capabilities, window);
   if (chosenExtent.width == 0 || chosenExtent.height == 0) {
@@ -141,21 +153,22 @@ void Swapchain::createSwapchain(PresentMode preferred) {
     // framebuffer is 0×0, so minimizing at runtime is handled.
     throw std::runtime_error(
         "Cannot create a swap chain: the window has no drawable area "
-        "(framebuffer is 0×0 and the surface reports degenerate bounds). "
+        "(framebuffer is 0x0 and the surface reports degenerate bounds). "
         "Restore/un-minimize the window before creating the renderer.");
   }
 
   // chooseSwapPresentMode is pure (no logging); report a fallback here. Warn
-  // once per process — createSwapchain runs on every resize, so warning each
-  // time would be noise.
+  // once per requested mode — createSwapchain runs on every resize, so warning
+  // each time would be noise, while a single process-wide flag would hide the
+  // fallback of a second, different mode.
   if (preferred != PresentMode::Vsync &&
-      presentMode == VK_PRESENT_MODE_FIFO_KHR) {
-    static bool warned = false;
-    if (!warned) {
+      chosenPresentMode == VK_PRESENT_MODE_FIFO_KHR) {
+    const uint32_t preferredBit = 1u << static_cast<uint32_t>(preferred);
+    if ((reportedPresentFallbacks & preferredBit) == 0) {
       std::cerr << "Warning: preferred present mode "
                 << (preferred == PresentMode::Mailbox ? "Mailbox" : "Immediate")
                 << " unavailable; falling back to VK_PRESENT_MODE_FIFO_KHR.\n";
-      warned = true;
+      reportedPresentFallbacks |= preferredBit;
     }
   }
 
@@ -163,7 +176,7 @@ void Swapchain::createSwapchain(PresentMode preferred) {
   // displayed); request an extra image so the driver doesn't have to discard
   // newly-rendered frames as aggressively. FIFO/Immediate are fine with +1.
   const uint32_t requestedExtra =
-      presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? 2 : 1;
+      chosenPresentMode == VK_PRESENT_MODE_MAILBOX_KHR ? 2 : 1;
   uint32_t imageCount = support.capabilities.minImageCount + requestedExtra;
   if (support.capabilities.maxImageCount > 0 &&
       imageCount > support.capabilities.maxImageCount) {
@@ -212,7 +225,7 @@ void Swapchain::createSwapchain(PresentMode preferred) {
         supported & (~supported + 1u));  // lowest set bit
   }
 
-  createInfo.presentMode = presentMode;
+  createInfo.presentMode = chosenPresentMode;
   createInfo.clipped = VK_TRUE;
 
   minImageCount = imageCount;
@@ -249,6 +262,14 @@ void Swapchain::createSwapchain(PresentMode preferred) {
 
   imageFormat = surfaceFormat.format;
   extent = chosenExtent;
+  presentMode = chosenPresentMode;
+}
+
+auto Swapchain::resolvePresentMode(PresentMode preferred) const
+    -> VkPresentModeKHR {
+  const SwapChainSupportDetails support =
+      querySwapChainSupport(ctx.physicalDevice, ctx.surface);
+  return vkutil::chooseSwapPresentMode(support.presentModes, preferred);
 }
 
 void Swapchain::createImageViews() {
@@ -427,7 +448,7 @@ void Swapchain::createFramebuffers() {
     framebuffers.resize(imageViews.size());
 
     for (size_t i = 0; i < imageViews.size(); i++) {
-      std::array attachments = {imageViews[i], depthImageViews[i]};
+      std::array attachments = {imageViews[i], depthImageView};
 
       VkFramebufferCreateInfo framebufferInfo{};
       framebufferInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -478,59 +499,55 @@ auto Swapchain::findDepthFormat() const -> VkFormat {
 void Swapchain::createDepthResources() {
   depthFormat = findDepthFormat();
 
-  // One depth image per swap-chain image. Each acquired image index is owned
-  // by exactly one in-flight frame at a time, so keying depth off the image
-  // index keeps overlapping frames from racing on a shared depth buffer.
-  depthImages.assign(images.size(), VK_NULL_HANDLE);
-  depthAllocations.assign(images.size(), VK_NULL_HANDLE);
-  depthImageViews.assign(images.size(), VK_NULL_HANDLE);
+  // One depth image for the whole swap chain. Frames that overlap on the GPU
+  // all target it, which is safe because the render pass's EXTERNAL -> 0
+  // dependency makes each frame's depth clear wait for the previous frame's
+  // depth writes (see createRenderPass). A depth image per swap-chain image
+  // would cost several times the memory for no additional safety.
+  VkImageCreateInfo imageInfo{};
+  imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+  imageInfo.imageType = VK_IMAGE_TYPE_2D;
+  imageInfo.extent.width = extent.width;
+  imageInfo.extent.height = extent.height;
+  imageInfo.extent.depth = 1;
+  imageInfo.mipLevels = 1;
+  imageInfo.arrayLayers = 1;
+  imageInfo.format = depthFormat;
+  imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+  imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  imageInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+  imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+  imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-  for (size_t i = 0; i < images.size(); i++) {
-    VkImageCreateInfo imageInfo{};
-    imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    imageInfo.imageType = VK_IMAGE_TYPE_2D;
-    imageInfo.extent.width = extent.width;
-    imageInfo.extent.height = extent.height;
-    imageInfo.extent.depth = 1;
-    imageInfo.mipLevels = 1;
-    imageInfo.arrayLayers = 1;
-    imageInfo.format = depthFormat;
-    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    imageInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  VmaAllocationCreateInfo allocCreateInfo{};
+  allocCreateInfo.usage = VMA_MEMORY_USAGE_AUTO;
 
-    VmaAllocationCreateInfo allocCreateInfo{};
-    allocCreateInfo.usage = VMA_MEMORY_USAGE_AUTO;
+  // vmaCreateImage also leaves its outputs undefined on failure; create into
+  // locals and publish only on success so cleanup() never destroys garbage
+  // handles.
+  VkImage newDepthImage = VK_NULL_HANDLE;
+  VmaAllocation newDepthAllocation = VK_NULL_HANDLE;
+  vkCheck(vmaCreateImage(ctx.allocator, &imageInfo, &allocCreateInfo,
+                         &newDepthImage, &newDepthAllocation, nullptr),
+          "Failed to create depth image");
+  depthImage = newDepthImage;
+  depthAllocation = newDepthAllocation;
 
-    // vmaCreateImage also leaves its outputs undefined on failure; create
-    // into locals and publish only on success so cleanup() never destroys
-    // garbage handles.
-    VkImage depthImage = VK_NULL_HANDLE;
-    VmaAllocation depthAllocation = VK_NULL_HANDLE;
-    vkCheck(vmaCreateImage(ctx.allocator, &imageInfo, &allocCreateInfo,
-                           &depthImage, &depthAllocation, nullptr),
-            "Failed to create depth image");
-    depthImages[i] = depthImage;
-    depthAllocations[i] = depthAllocation;
+  VkImageViewCreateInfo viewInfo{};
+  viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  viewInfo.image = depthImage;
+  viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  viewInfo.format = depthFormat;
+  viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+  viewInfo.subresourceRange.baseMipLevel = 0;
+  viewInfo.subresourceRange.levelCount = 1;
+  viewInfo.subresourceRange.baseArrayLayer = 0;
+  viewInfo.subresourceRange.layerCount = 1;
 
-    VkImageViewCreateInfo viewInfo{};
-    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    viewInfo.image = depthImages[i];
-    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = depthFormat;
-    viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    viewInfo.subresourceRange.baseMipLevel = 0;
-    viewInfo.subresourceRange.levelCount = 1;
-    viewInfo.subresourceRange.baseArrayLayer = 0;
-    viewInfo.subresourceRange.layerCount = 1;
-
-    VkImageView depthView = VK_NULL_HANDLE;
-    vkCheck(vkCreateImageView(ctx.device, &viewInfo, nullptr, &depthView),
-            "Failed to create depth image view");
-    depthImageViews[i] = depthView;
-  }
+  VkImageView newDepthView = VK_NULL_HANDLE;
+  vkCheck(vkCreateImageView(ctx.device, &viewInfo, nullptr, &newDepthView),
+          "Failed to create depth image view");
+  depthImageView = newDepthView;
 }
 
 void Swapchain::destroyImageResources() {
@@ -544,21 +561,17 @@ void Swapchain::destroyImageResources() {
   }
   imageViews.clear();
 
-  for (auto depthView : depthImageViews) {
-    if (depthView != VK_NULL_HANDLE) {
-      vkDestroyImageView(ctx.device, depthView, nullptr);
-    }
+  if (depthImageView != VK_NULL_HANDLE) {
+    vkDestroyImageView(ctx.device, depthImageView, nullptr);
+    depthImageView = VK_NULL_HANDLE;
   }
-  depthImageViews.clear();
 
-  // depthImages and depthAllocations stay in lockstep; vmaDestroyImage is a
-  // no-op on VK_NULL_HANDLE, so a partially-constructed set (after a throw
-  // mid-createDepthResources) tears down safely.
-  for (size_t i = 0; i < depthImages.size(); i++) {
-    vmaDestroyImage(ctx.allocator, depthImages[i], depthAllocations[i]);
-  }
-  depthImages.clear();
-  depthAllocations.clear();
+  // vmaDestroyImage is a no-op on VK_NULL_HANDLE, so a depth image that was
+  // never created (after a throw before or in createDepthResources) tears down
+  // safely.
+  vmaDestroyImage(ctx.allocator, depthImage, depthAllocation);
+  depthImage = VK_NULL_HANDLE;
+  depthAllocation = VK_NULL_HANDLE;
 }
 
 void Swapchain::cleanup() {

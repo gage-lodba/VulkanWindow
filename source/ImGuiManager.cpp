@@ -6,8 +6,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <new>
 #include <stdexcept>
-#include <utility>
+#include <vector>
 
 #include "VulkanUtils.h"  // srgbToLinear
 
@@ -32,65 +33,137 @@ void logImGuiVulkanResult(VkResult result) {
   }
 }
 
+// The main-viewport pipeline description: subpass 0 of `renderPass`, no MSAA.
+// Shared by backend init and by the pipeline swap after a surface-format
+// change, so the two can't drift apart.
+auto mainPipelineInfo(VkRenderPass renderPass)
+    -> ImGui_ImplVulkan_PipelineInfo {
+  ImGui_ImplVulkan_PipelineInfo pipelineInfo{};
+  pipelineInfo.RenderPass = renderPass;
+  pipelineInfo.Subpass = 0;
+  pipelineInfo.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+  return pipelineInfo;
+}
+
+// When viewports are enabled an ImGui window dragged out becomes a real OS
+// window. Rounded corners look wrong against a rectangular OS frame, and a
+// translucent WindowBg blends with whatever's behind the host window. The
+// ImGui docs' recommended adjustment is to square the rounding and force
+// full opacity in that mode. A no-op when multi-viewport is off (the default).
+void squareWindowsForViewports(ImGuiStyle &style) {
+#ifdef IMGUI_HAS_DOCK
+  if ((ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
+    style.WindowRounding = 0.f;
+    style.Colors[ImGuiCol_WindowBg].w = 1.f;
+  }
+#else
+  (void)style;
+#endif
+}
+
+// The ImGui contexts owned by live managers, oldest first. Only consulted when
+// a manager dies while its context is the current one: the current-context
+// slot is then handed to the most recently created manager that is still
+// alive, instead of being left null for the surviving Application's own code
+// to trip over. ImGui (like GLFW) is driven from one thread, so no locking.
+auto liveContexts() -> std::vector<ImGuiContext *> & {
+  static std::vector<ImGuiContext *> contexts;
+  return contexts;
+}
+
 }  // namespace
 
-ImGuiManager::ImGuiManager(
-    GLFWwindow *window, uint32_t apiVersion, VkInstance instance,
-    VkPhysicalDevice physicalDevice, VkDevice device, uint32_t queueFamily,
-    VkQueue queue, VkRenderPass renderPass, VkPipelineCache pipelineCache,
-    uint32_t minImageCount, uint32_t imageCount, uint32_t textureSlots,
-    std::function<void()> styleCallback, bool linearizeStyleColors,
-    std::function<void()> fontCallback)
-    : initWindow(window),
-      initApiVersion(apiVersion),
-      initInstance(instance),
-      initPhysicalDevice(physicalDevice),
-      initDevice(device),
-      initQueueFamily(queueFamily),
-      initQueue(queue),
-      initRenderPass(renderPass),
-      initPipelineCache(pipelineCache),
-      initMinImageCount(minImageCount),
-      initImageCount(imageCount),
-      initTextureSlots(textureSlots),
-      styleCallback(std::move(styleCallback)),
-      fontCallback(std::move(fontCallback)),
-      linearizeStyleColors(linearizeStyleColors) {
+ImGuiManager::ImGuiManager(const ImGuiBackendInfo &backendInfo)
+    : info(backendInfo) {
+  IMGUI_CHECKVERSION();
+  // CreateContext() only makes the new context current when no other context
+  // exists. With a second manager alive it would leave *that* one current, and
+  // everything below would configure the wrong context — so select ours
+  // explicitly, here and at every other entry point (see makeCurrent()).
+  context = ImGui::CreateContext();
+  // CreateContext() returns null only if its allocation fails. Guard here
+  // rather than in the catch below: DestroyContext(nullptr) acts on the
+  // *current* context (which may belong to another Application), not on ours.
+  if (context == nullptr) {
+    throw std::bad_alloc();
+  }
   try {
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    contextCreated = true;
-    ImGuiIO &io = ImGui::GetIO();
-    io.IniFilename = nullptr;  // Disable layout persistence (stateless UI)
-
-#ifdef IMGUI_HAS_DOCK
-    // Dear ImGui docking branch: enable docking. Master-branch ImGui (no
-    // IMGUI_HAS_DOCK) skips this entire block.
-    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-
-    // ImGuiConfigFlags_ViewportsEnable (multi-viewport: real OS windows for
-    // ImGui windows dragged out of the main viewport) is deliberately left
-    // off. The vendored ImGui 1.92.9b Vulkan backend submits a layout
-    // transition on swap-chain images it has never acquired every time it
-    // creates or resizes one of its viewport swap chains
-    // (ImGui_ImplVulkanH_CreateOrResizeWindow, deps/ImGui/backends/
-    // imgui_impl_vulkan.cpp:1961-1987). The validation layer reports that as
-    // an error ("performs a layout transition on presentable VkImage ... but
-    // the image has not been acquired"), which aborts the process whenever
-    // VULKANWINDOW_VALIDATION_ABORT is set. Upstream: ocornut/imgui#9496.
-    //
-    // An app that wants multi-viewport back (e.g. after patching or upgrading
-    // the backend) can set the flag from its style callback: finalizeInit()
-    // applies the style before it initialises the backends, so the flag is in
-    // place before the first frame.
-#endif
-
-    setupStyle();
-    applyFontCallbackIfNeeded();
+    liveContexts().push_back(context);
   } catch (...) {
-    if (contextCreated) ImGui::DestroyContext();
+    ImGui::DestroyContext(context);
     throw;
   }
+  makeCurrent();
+
+  ImGuiIO &io = ImGui::GetIO();
+  io.IniFilename = nullptr;  // Disable layout persistence (stateless UI)
+
+#ifdef IMGUI_HAS_DOCK
+  // Dear ImGui docking branch: enable docking. Master-branch ImGui (no
+  // IMGUI_HAS_DOCK) skips this entire block.
+  io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+
+  // ImGuiConfigFlags_ViewportsEnable (multi-viewport: real OS windows for
+  // ImGui windows dragged out of the main viewport) is deliberately left
+  // off. The vendored ImGui 1.92.9b Vulkan backend submits a layout
+  // transition on swap-chain images it has never acquired every time it
+  // creates or resizes one of its viewport swap chains
+  // (ImGui_ImplVulkanH_CreateOrResizeWindow, deps/ImGui/backends/
+  // imgui_impl_vulkan.cpp:1961-1987). The validation layer reports that as
+  // an error ("performs a layout transition on presentable VkImage ... but
+  // the image has not been acquired"), which aborts the process whenever
+  // VULKANWINDOW_VALIDATION_ABORT is set. Upstream: ocornut/imgui#9496.
+  //
+  // An app that wants multi-viewport back (e.g. after patching or upgrading
+  // the backend) sets the flag before the backends are initialised — from a
+  // style callback, or directly on ImGui::GetIO() before run().
+#endif
+
+  applyBuiltInTheme();
+}
+
+ImGuiManager::~ImGuiManager() {
+  // Another context may be the current one; shut down *ours* and then hand
+  // the current-context slot back (see the end of this function).
+  ImGuiContext *previous = ImGui::GetCurrentContext();
+  makeCurrent();
+
+  // Backends first (ImGui_ImplVulkan_Shutdown also destroys the descriptor pool
+  // the backend created), then the context. Guarded so a manager whose
+  // finalizeInit() never ran still tears down cleanly.
+  if (backendsInited) {
+    ImGui_ImplVulkan_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+  }
+  ImGui::DestroyContext(context);
+
+  std::vector<ImGuiContext *> &live = liveContexts();
+  std::erase(live, context);
+
+  // If some other context was current, it still is. If ours was, fall back to
+  // the newest surviving manager's context (null when this was the last one),
+  // so another Application that is still alive keeps a usable ImGui.
+  if (previous != context) {
+    ImGui::SetCurrentContext(previous);
+  } else {
+    ImGui::SetCurrentContext(live.empty() ? nullptr : live.back());
+  }
+}
+
+void ImGuiManager::makeCurrent() const { ImGui::SetCurrentContext(context); }
+
+void ImGuiManager::finalizeInit() {
+  if (backendsInited) return;
+  makeCurrent();
+
+  // The app has had its chance to configure ImGui by now. Multi-viewport can
+  // only have been switched on after construction, so adapt the built-in theme
+  // to it here. A user style callback owns the style; leave that alone.
+  if (!hasUserStyle) {
+    squareWindowsForViewports(ImGui::GetStyle());
+  }
+
+  initBackends();
 }
 
 void ImGuiManager::initBackends() {
@@ -99,23 +172,23 @@ void ImGuiManager::initBackends() {
 
   try {
     // install_callbacks=true makes the ImGui backend chain its callbacks with
-    // whatever was registered before, so Window::framebufferResizeCallback
-    // (installed during Window construction) keeps firing. If ImGui init is
-    // ever moved earlier than Window setup, that chaining order flips and
-    // resize handling silently breaks.
-    if (!ImGui_ImplGlfw_InitForVulkan(initWindow, true)) {
+    // whatever was registered before, so Window's input thunks (installed
+    // during Window construction) keep firing. If ImGui init is ever moved
+    // earlier than Window setup, that chaining order flips and the app's input
+    // callbacks silently stop firing.
+    if (!ImGui_ImplGlfw_InitForVulkan(info.window, true)) {
       throw std::runtime_error("Failed to initialize ImGui GLFW backend");
     }
     glfwInited = true;
 
     ImGui_ImplVulkan_InitInfo initInfo{};
-    initInfo.ApiVersion = initApiVersion;
-    initInfo.Instance = initInstance;
-    initInfo.PhysicalDevice = initPhysicalDevice;
-    initInfo.Device = initDevice;
-    initInfo.QueueFamily = initQueueFamily;
-    initInfo.Queue = initQueue;
-    initInfo.PipelineCache = initPipelineCache;
+    initInfo.ApiVersion = info.apiVersion;
+    initInfo.Instance = info.instance;
+    initInfo.PhysicalDevice = info.physicalDevice;
+    initInfo.Device = info.device;
+    initInfo.QueueFamily = info.queueFamily;
+    initInfo.Queue = info.queue;
+    initInfo.PipelineCache = info.pipelineCache;
     // Let the backend create and own a correctly-typed descriptor pool rather
     // than hand-rolling one. ImGui 1.92 split the texture descriptor from a
     // single COMBINED_IMAGE_SAMPLER into separate SAMPLED_IMAGE + SAMPLER
@@ -126,14 +199,18 @@ void ImGuiManager::initBackends() {
     // backend's documented minimum so a small slot count can't trip its assert.
     initInfo.DescriptorPool = VK_NULL_HANDLE;
     initInfo.DescriptorPoolSize =
-        std::max(initTextureSlots + 1,
+        std::max(info.textureSlots + 1,
                  static_cast<uint32_t>(
                      IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE));
-    initInfo.PipelineInfoMain.RenderPass = initRenderPass;
-    initInfo.PipelineInfoMain.Subpass = 0;
-    initInfo.MinImageCount = initMinImageCount;
-    initInfo.ImageCount = initImageCount;
-    initInfo.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    initInfo.PipelineInfoMain = mainPipelineInfo(info.renderPass);
+    // MinImageCount only feeds the swap chains the backend creates for
+    // secondary viewports. ImageCount is, for the main viewport, nothing more
+    // than the number of vertex/index buffer sets the backend cycles through
+    // (one per rendered frame) — it is never compared against our swap chain,
+    // which is why a later change in the swap chain's image count needs no
+    // backend work at all.
+    initInfo.MinImageCount = info.minImageCount;
+    initInfo.ImageCount = info.frameBufferSets;
 #ifdef IMGUI_HAS_DOCK
     // For secondary viewports (multi-viewport). Backend creates the swap-
     // chain + render pass per viewport; we just pin the sample count.
@@ -147,15 +224,6 @@ void ImGuiManager::initBackends() {
       throw std::runtime_error("Failed to initialize ImGui Vulkan backend");
     }
     vulkanInited = true;
-
-    // Load user fonts (if any) if they aren't loaded for this context yet: a
-    // callback registered before run() was applied immediately by
-    // setFontCallback(), and one inherited from a previous context was applied
-    // by the constructor. With Dear ImGui >= 1.92's dynamic atlas the Vulkan
-    // backend uploads/refreshes the texture lazily each frame, so fonts can be
-    // added here (or later via setFontCallback) with no explicit
-    // ImGui_ImplVulkan_CreateFontsTexture call.
-    applyFontCallbackIfNeeded();
   } catch (...) {
     // ImGui_ImplVulkan_Shutdown destroys the backend-owned descriptor pool, so
     // no separate pool teardown is needed on the failure path.
@@ -167,41 +235,12 @@ void ImGuiManager::initBackends() {
   backendsInited = true;
 }
 
-void ImGuiManager::applyFontCallbackIfNeeded() {
-  // Apply at most once per ImGui context: fonts added here persist in the
-  // context's atlas, so replaying the callback would load every font twice.
-  if (fontsApplied || !fontCallback) return;
-  fontCallback();
-  fontsApplied = true;
-}
-
-void ImGuiManager::finalizeInit() {
-  if (backendsInited) return;
-
-  // Apply the style (and therefore any flag a style callback sets) *before* the
-  // backends are initialised. This is the whole point of splitting
-  // initialisation in two: the style callback is supplied by the app, which
-  // cannot run until Application's constructor has returned, so it must be
-  // applied here rather than during construction.
-  setupStyle();
-  initBackends();
-}
-
-ImGuiManager::~ImGuiManager() {
-  // Backends first (ImGui_ImplVulkan_Shutdown also destroys the descriptor pool
-  // the backend created), then the context. Guarded so a manager whose
-  // finalizeInit() never ran — or whose context creation threw — still tears
-  // down cleanly.
-  if (backendsInited) {
-    ImGui_ImplVulkan_Shutdown();
-    ImGui_ImplGlfw_Shutdown();
-  }
-  if (contextCreated) {
-    ImGui::DestroyContext();
-  }
-}
-
 void ImGuiManager::newFrame() {
+  makeCurrent();
+  // No-op once the backends are up; makes a frame started before the app
+  // called finalizeInit() itself well-defined instead of a null dereference.
+  finalizeInit();
+
   ImGui_ImplVulkan_NewFrame();
   ImGui_ImplGlfw_NewFrame();
   ImGui::NewFrame();
@@ -214,8 +253,8 @@ void ImGuiManager::render(VkCommandBuffer commandBuffer) {
 
 void ImGuiManager::renderPlatformWindows() {
 #ifdef IMGUI_HAS_DOCK
-  ImGuiIO &io = ImGui::GetIO();
-  if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
+  const ImGuiIO &io = ImGui::GetIO();
+  if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
     // Spawns/destroys/resizes platform windows for secondary viewports, then
     // dispatches each viewport's Renderer_RenderWindow + Platform_RenderWindow
     // callbacks installed by the Vulkan/GLFW backends. Each secondary viewport
@@ -232,68 +271,72 @@ void ImGuiManager::renderPlatformWindows() {
 #endif
 }
 
-void ImGuiManager::setMinImageCount(uint32_t minImageCount) {
-  // WARNING: the ImGui Vulkan backend treats a *change* of this value as
-  // unsupported and fires IM_ASSERT(0) ("FIXME-VIEWPORT: Unsupported. Need to
-  // recreate all swap chains!", imgui_impl_vulkan.cpp). The renderer never
-  // calls this — a changed min image count rebuilds the ImGui context instead
-  // (see VulkanRenderer::recreateSwapChain). Only call it with the value the
-  // context was constructed with.
-  ImGui_ImplVulkan_SetMinImageCount(minImageCount);
-}
-
-void ImGuiManager::setStyleCallback(std::function<void()> callback) {
-  styleCallback = std::move(callback);
-  // Apply immediately so the new style takes effect right away
-  if (styleCallback) {
-    styleCallback();
-  }
-}
-
-void ImGuiManager::setFontCallback(std::function<void()> callback) {
-  fontCallback = std::move(callback);
-  // Apply immediately; the Vulkan backend re-uploads the atlas on the next
-  // frame (dynamic font atlas, Dear ImGui >= 1.92). Record that this context
-  // has the fonts so initBackends() doesn't replay the callback (which would
-  // load every font twice).
-  if (fontCallback) {
-    fontCallback();
-    fontsApplied = true;
-  }
-}
-
-void ImGuiManager::setupStyle() {
-  if (styleCallback) {
-    styleCallback();
+void ImGuiManager::setStyleCallback(const std::function<void()> &callback) {
+  makeCurrent();
+  hasUserStyle = static_cast<bool>(callback);
+  if (!callback) {
+    applyBuiltInTheme();
     return;
   }
+  // Exactly once, on top of the built-in theme applied at construction. The
+  // context is never rebuilt, so there is nothing to replay later — which is
+  // what makes non-idempotent callbacks (ScaleAllSizes, ...) safe.
+  callback();
+}
 
-  // Default built-in dark theme
+void ImGuiManager::setFontCallback(const std::function<void()> &callback) {
+  makeCurrent();
+  // Exactly once: fonts added here persist in the context's atlas for its
+  // whole lifetime, and the Vulkan backend (re)uploads the atlas lazily on the
+  // next frame (dynamic font atlas, Dear ImGui >= 1.92).
+  if (callback) {
+    callback();
+  }
+}
+
+void ImGuiManager::setRenderPass(VkRenderPass renderPass,
+                                 bool linearizeStyleColors) {
+  makeCurrent();
+
+  const bool encodingChanged =
+      linearizeStyleColors != info.linearizeStyleColors;
+  info.renderPass = renderPass;
+  info.linearizeStyleColors = linearizeStyleColors;
+
+  if (backendsInited) {
+    // Swap just the main pipeline: descriptor pool, sampler, font atlas and
+    // every ImGui_ImplVulkan_AddTexture handle live on. Before the backends
+    // are up there is no pipeline yet; initBackends() picks up the stored
+    // render pass.
+    const ImGui_ImplVulkan_PipelineInfo pipelineInfo =
+        mainPipelineInfo(renderPass);
+    ImGui_ImplVulkan_CreateMainPipeline(&pipelineInfo);
+  }
+
+  // The built-in palette is stored already converted for the swap-chain
+  // encoding, so a flip between sRGB and UNORM needs it rebuilt. A user style
+  // callback's colours are the app's to convert (it is told via
+  // SwapchainRecreateInfo::formatChanged).
+  if (encodingChanged && !hasUserStyle) {
+    applyBuiltInTheme();
+  }
+}
+
+void ImGuiManager::applyBuiltInTheme() const {
   ImGui::StyleColorsDark();
 
-  ImGuiStyle *style = &ImGui::GetStyle();
-  style->WindowRounding = 8.f;
-  style->FrameRounding = 8.f;
-  style->WindowBorderSize = 0.f;
+  ImGuiStyle &style = ImGui::GetStyle();
+  style.WindowRounding = 8.f;
+  style.FrameRounding = 8.f;
+  style.WindowBorderSize = 0.f;
 
-  style->Colors[ImGuiCol_WindowBg] = ImColor(24, 24, 24, 255);
-  style->Colors[ImGuiCol_Text] = ImColor(255, 255, 255, 255);
-  style->Colors[ImGuiCol_Button] = ImColor(1.0f, 1.0f, 1.0f, 0.125f);
-  style->Colors[ImGuiCol_ButtonHovered] = ImColor(1.0f, 1.0f, 1.0f, 0.25f);
-  style->Colors[ImGuiCol_ButtonActive] = ImColor(1.0f, 1.0f, 1.0f, 0.5f);
+  style.Colors[ImGuiCol_WindowBg] = ImColor(24, 24, 24, 255);
+  style.Colors[ImGuiCol_Text] = ImColor(255, 255, 255, 255);
+  style.Colors[ImGuiCol_Button] = ImColor(1.0f, 1.0f, 1.0f, 0.125f);
+  style.Colors[ImGuiCol_ButtonHovered] = ImColor(1.0f, 1.0f, 1.0f, 0.25f);
+  style.Colors[ImGuiCol_ButtonActive] = ImColor(1.0f, 1.0f, 1.0f, 0.5f);
 
-#ifdef IMGUI_HAS_DOCK
-  // When viewports are enabled an ImGui window dragged out becomes a real OS
-  // window. Rounded corners look wrong against a rectangular OS frame, and a
-  // translucent WindowBg blends with whatever's behind the host window. The
-  // ImGui docs' recommended adjustment is to square the rounding and force
-  // full opacity in that mode.
-  ImGuiIO &io = ImGui::GetIO();
-  if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
-    style->WindowRounding = 0.f;
-    style->Colors[ImGuiCol_WindowBg].w = 1.f;
-  }
-#endif
+  squareWindowsForViewports(style);
 
   // On an sRGB swap-chain the GPU applies a linear→sRGB encode on store. ImGui
   // authors its palette in sRGB, so without compensation every colour is
@@ -301,8 +344,8 @@ void ImGuiManager::setupStyle() {
   // the hardware encode reproduces the authored colours. Consumer-pushed
   // ImGuiCol_* / PushStyleColor values aren't covered — apply vkutil::
   // srgbToLinear to those yourself (see SurfaceFormatPreference::Srgb).
-  if (linearizeStyleColors) {
-    for (ImVec4 &c : style->Colors) {
+  if (info.linearizeStyleColors) {
+    for (ImVec4 &c : style.Colors) {
       c.x = vkutil::srgbToLinear(c.x);
       c.y = vkutil::srgbToLinear(c.y);
       c.z = vkutil::srgbToLinear(c.z);

@@ -83,16 +83,20 @@ TEST_CASE("isSrgbFormat rejects non-sRGB formats") {
 // which values are actually required to be mapped. The local 1.4.363 headers
 // define 50 distinct values; 1.3.275 defines 47.
 
-// The newest VK_HEADER_VERSION the table was extracted from. Bump the table
-// (and this constant) when the project's Vulkan headers move past it; until
-// then a newer header fails to compile with the message below instead of
-// silently skipping the new codes.
-static_assert(VK_HEADER_VERSION <= 363,
-              "VkResult table in tests/test_utils.cpp was extracted from "
-              "vulkan_core.h VK_HEADER_VERSION 363 — re-extract it (see the "
-              "comment above) and bump this guard");
-
 namespace {
+
+// The newest VK_HEADER_VERSION the table was extracted from. Newer headers may
+// define VkResult values the table (and vkResultString) do not know yet; the
+// "table is current" test case below reports that at run time.
+//
+// It is a warning there, and deliberately not a static_assert here:
+// Vulkan-Headers publishes a new patch version every week or two, so a
+// compile-time guard breaks the entire test build — locally after a distro
+// update, and in CI on any runner whose headers roll (Homebrew, the "latest"
+// Vulkan SDK) — the day one lands, without any change to this repository. An
+// unmapped code still formats as "VK_RESULT_<unknown>", which is the
+// documented behaviour, so nothing about it warrants a red build.
+constexpr int kTableHeaderVersion = 363;
 
 struct ExpectedResult {
   int32_t value;
@@ -204,6 +208,17 @@ TEST_CASE("vkResultString names every result value in the Vulkan headers") {
   checkResultsAreMapped(kResultsAddedAfter275,
                         std::size(kResultsAddedAfter275));
 #endif
+}
+
+TEST_CASE("vkResultString table is current for these Vulkan headers") {
+  // WARN, not CHECK: see kTableHeaderVersion. When this fires, re-extract the
+  // table (recipe above), extend the vkResultString switch, and bump
+  // kTableHeaderVersion.
+  WARN_MESSAGE(VK_HEADER_VERSION <= kTableHeaderVersion, "Vulkan headers ",
+               VK_HEADER_VERSION,
+               " are newer than the VkResult table (extracted from ",
+               kTableHeaderVersion,
+               "): result codes added since may map to VK_RESULT_<unknown>");
 }
 
 TEST_CASE("vkResultString falls back for unknown codes") {

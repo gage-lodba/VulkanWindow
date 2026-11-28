@@ -2,7 +2,24 @@
 
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
+
+#include "GlfwError.h"
+
+namespace {
+
+// GLFW callbacks only identify the GLFWwindow. It is mapped back to its Window
+// here instead of through the window's user pointer: a window has exactly one,
+// and Application::getWindow() hands the raw handle to the application, which
+// is entitled to use it. GLFW's window functions (and therefore every access
+// to this map) are main-thread-only, so no locking is needed.
+auto windowRegistry() -> std::unordered_map<GLFWwindow *, Window *> & {
+  static std::unordered_map<GLFWwindow *, Window *> registry;
+  return registry;
+}
+
+}  // namespace
 
 Window::Window(int width, int height, std::string_view title, bool resizable) {
   initWindow(width, height, title, resizable);
@@ -28,14 +45,24 @@ void Window::initWindow(int width, int height, std::string_view title,
   // the resulting framebuffer is larger.
   window = glfwCreateWindow(width, height, titleStr.c_str(), nullptr, nullptr);
   if (!window) {
-    throw std::runtime_error("Failed to create GLFW window");
+    throw std::runtime_error(
+        vkutil::describeGlfwFailure("Failed to create GLFW window"));
+  }
+
+  // Register before installing any callback, so a thunk can always resolve the
+  // Window. The destructor won't run if this throws, so undo the creation.
+  try {
+    windowRegistry().emplace(window, this);
+  } catch (...) {
+    glfwDestroyWindow(window);
+    window = nullptr;
+    throw;
   }
 
   // Seed the cached framebuffer dimensions with actual pixel values so HiDPI
   // consumers get correct values before the first resize callback fires.
   glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
 
-  glfwSetWindowUserPointer(window, this);
   glfwSetFramebufferSizeCallback(window, framebufferResizeCallback);
 
   // Install input thunks now, before ImGui's GLFW backend is initialised
@@ -50,9 +77,41 @@ void Window::initWindow(int width, int height, std::string_view title,
   glfwSetCharCallback(window, charCallbackThunk);
 }
 
+auto Window::fromGlfw(GLFWwindow *glfwWindow) noexcept -> Window * {
+  const auto &registry = windowRegistry();
+  const auto it = registry.find(glfwWindow);
+  return it != registry.end() ? it->second : nullptr;
+}
+
+template <typename Callback, typename... Args>
+void Window::dispatch(GLFWwindow *glfwWindow, Callback Window::*member,
+                      Args... args) noexcept {
+  Window *self = fromGlfw(glfwWindow);
+  if (self == nullptr || !(self->*member)) return;
+  // A callback already failed during this round of event processing: the app
+  // is about to be told (pollEvents() rethrows), so don't feed it more input
+  // on top of state it may have left half-updated.
+  if (self->pendingCallbackError) return;
+
+  // GLFW is a C library; letting a C++ exception unwind through its frames is
+  // undefined behaviour (and, at best, an immediate std::terminate with no
+  // cleanup). Park the exception and rethrow it once GLFW has returned.
+  try {
+    (self->*member)(args...);
+  } catch (...) {
+    self->pendingCallbackError = std::current_exception();
+  }
+}
+
+void Window::rethrowPendingCallbackError() {
+  if (pendingCallbackError) {
+    std::rethrow_exception(std::exchange(pendingCallbackError, nullptr));
+  }
+}
+
 void Window::framebufferResizeCallback(GLFWwindow *window, int width,
                                        int height) {
-  auto *self = static_cast<Window *>(glfwGetWindowUserPointer(window));
+  Window *self = fromGlfw(window);
   if (!self) return;
   self->framebufferWidth = width;
   self->framebufferHeight = height;
@@ -61,45 +120,33 @@ void Window::framebufferResizeCallback(GLFWwindow *window, int width,
 
 void Window::keyCallbackThunk(GLFWwindow *window, int key, int scancode,
                               int action, int mods) {
-  auto *self = static_cast<Window *>(glfwGetWindowUserPointer(window));
-  if (self && self->keyCallback) {
-    self->keyCallback(key, scancode, action, mods);
-  }
+  dispatch(window, &Window::keyCallback, key, scancode, action, mods);
 }
 
 void Window::cursorPosCallbackThunk(GLFWwindow *window, double xpos,
                                     double ypos) {
-  auto *self = static_cast<Window *>(glfwGetWindowUserPointer(window));
-  if (self && self->cursorPosCallback) {
-    self->cursorPosCallback(xpos, ypos);
-  }
+  dispatch(window, &Window::cursorPosCallback, xpos, ypos);
 }
 
 void Window::mouseButtonCallbackThunk(GLFWwindow *window, int button,
                                       int action, int mods) {
-  auto *self = static_cast<Window *>(glfwGetWindowUserPointer(window));
-  if (self && self->mouseButtonCallback) {
-    self->mouseButtonCallback(button, action, mods);
-  }
+  dispatch(window, &Window::mouseButtonCallback, button, action, mods);
 }
 
 void Window::scrollCallbackThunk(GLFWwindow *window, double xoffset,
                                  double yoffset) {
-  auto *self = static_cast<Window *>(glfwGetWindowUserPointer(window));
-  if (self && self->scrollCallback) {
-    self->scrollCallback(xoffset, yoffset);
-  }
+  dispatch(window, &Window::scrollCallback, xoffset, yoffset);
 }
 
 void Window::charCallbackThunk(GLFWwindow *window, unsigned int codepoint) {
-  auto *self = static_cast<Window *>(glfwGetWindowUserPointer(window));
-  if (self && self->charCallback) {
-    self->charCallback(codepoint);
-  }
+  dispatch(window, &Window::charCallback, codepoint);
 }
 
 void Window::cleanup() noexcept {
   if (window) {
+    // Unregister first: glfwDestroyWindow can still deliver callbacks (focus
+    // loss, for one), and they must not reach a Window that is going away.
+    windowRegistry().erase(window);
     glfwDestroyWindow(window);
     window = nullptr;
   }
@@ -109,9 +156,15 @@ auto Window::shouldClose() const noexcept -> bool {
   return glfwWindowShouldClose(window) != 0;
 }
 
-void Window::pollEvents() noexcept { glfwPollEvents(); }
+void Window::pollEvents() {
+  glfwPollEvents();
+  rethrowPendingCallbackError();
+}
 
-void Window::waitEvents() noexcept { glfwWaitEvents(); }
+void Window::waitEvents() {
+  glfwWaitEvents();
+  rethrowPendingCallbackError();
+}
 
 void Window::setKeyCallback(KeyCallback callback) {
   keyCallback = std::move(callback);

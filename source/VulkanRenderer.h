@@ -12,20 +12,32 @@
 #include <string_view>
 #include <vector>
 
-#include "RendererTypes.h"          // PresentMode, SurfaceFormatPreference
+#include "RendererTypes.h"          // PresentMode, SurfaceFormatPreference, ...
 #include "SwapchainRecreateInfo.h"  // payload of setSwapchainRecreatedCallback
 
 class ImGuiManager;
 class Swapchain;
 class VulkanContext;
 
+/// Construction-time settings for VulkanRenderer. Application fills this from
+/// its own ApplicationConfig.
+struct RendererConfig {
+  PresentMode presentMode{PresentMode::Vsync};
+  /// Frames the CPU may queue ahead of the GPU. Must be > 0.
+  uint32_t framesInFlight{2};
+  SurfaceFormatPreference formatPreference{SurfaceFormatPreference::Unorm};
+  /// Namespaces the on-disk pipeline cache and is reported to the driver. Only
+  /// read during construction.
+  std::string_view appName{"VulkanWindow"};
+  /// Max user textures registered with ImGui_ImplVulkan_AddTexture at once.
+  uint32_t imguiTextureSlots{100};
+  ValidationMode validation{ValidationMode::Default};
+};
+
 class VulkanRenderer {
  public:
-  explicit VulkanRenderer(
-      GLFWwindow *window, PresentMode presentMode = PresentMode::Vsync,
-      uint32_t framesInFlight = 2,
-      SurfaceFormatPreference formatPreference = SurfaceFormatPreference::Unorm,
-      std::string_view appName = "VulkanWindow");
+  explicit VulkanRenderer(GLFWwindow *window,
+                          const RendererConfig &config = {});
   ~VulkanRenderer();
 
   VulkanRenderer(const VulkanRenderer &) = delete;
@@ -34,23 +46,26 @@ class VulkanRenderer {
   auto operator=(VulkanRenderer &&) -> VulkanRenderer & = delete;
 
   void drawFrame();
-  void notifyResized() noexcept { framebufferResized = true; }
+  void notifyResized() noexcept { rebuildRequested = true; }
 
   /// Complete ImGui initialisation (GLFW + Vulkan backends). Idempotent; a
-  /// no-op once the backends are up. Application::run() calls it for the
-  /// initial ImGui context, after the app has had the chance to register its
-  /// style/font callbacks (those cannot run any earlier, and the style must be
-  /// applied before the backends are initialised). recreateSwapChain() calls it
-  /// for every rebuilt context, before the app's recreated-callback fires.
-  /// Throws on failure.
+  /// no-op once the backends are up. It is separate from construction because
+  /// the backends read `io.ConfigFlags` as they initialise, and the app can
+  /// only set those (directly or from a style callback) once the renderer
+  /// exists. Application::run() calls it; an app that needs the backends
+  /// earlier — e.g. to register textures with ImGui_ImplVulkan_AddTexture
+  /// before the first frame — calls it itself. Throws on failure.
   void finalizeInit();
 
   /// Change the preferred present mode at runtime. Triggers a swap-chain
-  /// rebuild on the next frame. No-op if `mode` matches the current preference.
-  /// Note: the actual mode may still fall back to FIFO if the requested mode
-  /// isn't supported by the surface.
+  /// rebuild on the next frame — unless the swap-chain already runs the mode
+  /// this preference resolves to (a mode the surface doesn't offer resolves to
+  /// FIFO), in which case nothing is rebuilt. No-op if `mode` matches the
+  /// current preference.
   void setPresentMode(PresentMode mode);
 
+  /// The preferred (requested) mode. The mode actually in effect is
+  /// `getSwapchain().presentMode`.
   [[nodiscard]] auto getPresentMode() const noexcept -> PresentMode {
     return preferredPresentMode;
   }
@@ -71,19 +86,20 @@ class VulkanRenderer {
   void setRenderCallback(
       std::function<void(VkCommandBuffer, VkExtent2D)> callback);
 
-  /// Set a callback to customise the ImGui style/theme.
-  /// Replaces the built-in dark theme. Applied immediately.
+  /// Customise the ImGui style/theme. The callback is invoked exactly once,
+  /// immediately, on top of the built-in dark theme; an empty function
+  /// restores the built-in theme. Call it before finalizeInit()/run() when it
+  /// sets `io.ConfigFlags` the backends read at initialisation.
   /// Must be called from the thread that drives drawFrame(); not safe to
   /// invoke concurrently with drawFrame().
-  void setStyleCallback(std::function<void()> callback);
+  void setStyleCallback(const std::function<void()> &callback);
 
-  /// Set a callback that loads custom fonts into ImGui's atlas. Applied
-  /// immediately, and re-applied after a swap-chain rebuild that recreates the
-  /// ImGui context (e.g. a surface-format change) so the fonts persist. Inside
+  /// Load custom fonts into ImGui's atlas. The callback is invoked exactly
+  /// once, immediately; the fonts then live as long as the renderer. Inside
   /// it, add fonts via `ImGui::GetIO().Fonts->AddFontFromFileTTF(path, sizePx)`
   /// — Dear ImGui (>= 1.92) uploads the atlas lazily, so no manual texture
   /// build is needed. Must be called from the thread that drives drawFrame().
-  void setFontCallback(std::function<void()> callback);
+  void setFontCallback(const std::function<void()> &callback);
 
   /// Set a callback invoked right after the swap-chain is rebuilt (resize,
   /// present-mode switch, or surface-format change). The device is idle when it
@@ -91,12 +107,8 @@ class VulkanRenderer {
   /// it. Not called for the initial swap-chain — build those resources before
   /// run(). Must be set from / fires on the thread that drives drawFrame().
   ///
-  /// When `imguiContextRebuilt` is true the ImGui context (and its backends)
-  /// was torn down and recreated, so handles obtained from the ImGui Vulkan
-  /// backend — e.g. the VkDescriptorSet returned by
-  /// ImGui_ImplVulkan_AddTexture — are destroyed with it and must be
-  /// re-registered here. It is true for format, image-count and min-image-count
-  /// changes, so it can be true while `formatChanged` is false.
+  /// ImGui state is unaffected by a rebuild: the context, fonts and every
+  /// handle from ImGui_ImplVulkan_AddTexture stay valid.
   void setSwapchainRecreatedCallback(
       std::function<void(const SwapchainRecreateInfo &)> callback);
 
@@ -111,10 +123,10 @@ class VulkanRenderer {
   [[nodiscard]] auto getContext() const noexcept -> const VulkanContext &;
 
   /// Read-only access to swap-chain-keyed state (render pass, extent, colour/
-  /// depth formats, image views, framebuffers). The handles inside are
-  /// replaced when the swap-chain is rebuilt (resize / present-mode / format
-  /// change), so re-read each frame; don't cache the render pass or formats
-  /// across a resize.
+  /// depth formats, present mode, image views, framebuffers). The handles
+  /// inside are replaced when the swap-chain is rebuilt (resize / present-mode
+  /// / format change), so re-read each frame; don't cache the render pass or
+  /// formats across a resize.
   [[nodiscard]] auto getSwapchain() const noexcept -> const Swapchain &;
 
   /// Number of frames the CPU may queue ahead of the GPU (the constructor
@@ -140,10 +152,6 @@ class VulkanRenderer {
   // Destroy the per-image render-finished semaphores and clear the vector.
   // Safe to call with a partially-populated or empty vector.
   void destroyRenderFinishedSemaphores();
-  // Destroy and recreate the per-frame image-available semaphores in place.
-  // Used after vkAcquireNextImageKHR leaves a semaphore indeterminate
-  // (VK_ERROR_OUT_OF_DATE_KHR); the caller must have waited for device idle.
-  void recreateImageAvailableSemaphores();
   void createImGui();
   void cleanup();
 
@@ -162,24 +170,23 @@ class VulkanRenderer {
   std::vector<VkSemaphore> renderFinishedSemaphores;
   std::vector<VkFence> inFlightFences;
   uint32_t currentFrame{0};
-  bool framebufferResized{false};
+  // A swap-chain rebuild is wanted at the next opportunity (window resized,
+  // present-mode change, or a suboptimal acquire). Cleared by
+  // recreateSwapChain() once it commits to rebuilding — and deliberately left
+  // set when it has to defer because the window is minimized.
+  bool rebuildRequested{false};
   std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 1.0f};
-  // Set when vkAcquireNextImageKHR returns VK_ERROR_OUT_OF_DATE_KHR — the
-  // supplied semaphore is left in an indeterminate state per spec, so the
-  // imageAvailableSemaphores must be torn down and recreated. Cleared after
-  // recreateSwapChain rebuilds them.
-  bool acquireSemaphoresInvalid{false};
 
   std::unique_ptr<ImGuiManager> imguiManager;
   std::function<void()> uiCallback;
   std::function<void(VkCommandBuffer, VkExtent2D)> renderCallback;
-  std::function<void()> styleCallback;
-  std::function<void()> fontCallback;
   std::function<void(const SwapchainRecreateInfo &)> swapchainRecreatedCallback;
 
   // Number of frames the CPU may queue ahead of the GPU. Sized at construction;
   // controls the depth of the per-frame fence/semaphore/command-buffer arrays.
   uint32_t framesInFlight{2};
+  // Forwarded to the ImGui backend's descriptor pool at construction.
+  uint32_t imguiTextureSlots{100};
 
 #ifdef VULKAN_WINDOW_BEST_PRACTICES
   static constexpr bool enableBestPracticesValidation = true;

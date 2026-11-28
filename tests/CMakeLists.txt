@@ -2,10 +2,14 @@
 # touches a consumer build.
 #
 # Most tests are pure-logic (no Vulkan instance / device / window); the GPU-
-# resource tests (test_resources.cpp, test_descriptors.cpp) need a Vulkan ICD
-# at runtime and self-skip when none is present. In CI, the linux job installs
-# mesa-vulkan-drivers (lavapipe) and sets VK_ICD_FILENAMES so those tests run
-# against the software ICD.
+# resource tests (test_resources.cpp, test_descriptors.cpp, test_utils_gpu.cpp)
+# need a Vulkan ICD at runtime and self-skip when none is present. In CI, the
+# linux job installs mesa-vulkan-drivers (lavapipe) and sets VK_ICD_FILENAMES so
+# those tests run against the software ICD.
+#
+# test_window.cpp and test_imgui_manager.cpp exercise the window and ImGui
+# plumbing without a display: the former on GLFW's null platform, the latter on
+# an ImGui context whose backends are never initialised. They run anywhere.
 include(FetchContent)
 FetchContent_Declare(
   doctest
@@ -33,11 +37,14 @@ add_executable(VulkanWindowTests
   test_pipeline_cache_store.cpp
   test_resources.cpp
   test_descriptors.cpp
-  test_utils_gpu.cpp)
+  test_utils_gpu.cpp
+  test_window.cpp
+  test_imgui_manager.cpp)
 
-# Link the library to reach its headers + the functions under test. The tests
-# only call pure functions, but the static lib's transitive deps (Vulkan, GLFW,
-# VMA, imgui) link in harmlessly and need no runtime ICD/display to run.
+# Link the library to reach its headers + the functions under test. Its
+# transitive deps (Vulkan, GLFW, VMA, imgui) come along with it. None of the
+# tests needs a display; the GPU-resource ones need a Vulkan ICD at run time
+# and skip themselves when there is none (see the header comment above).
 target_link_libraries(VulkanWindowTests PRIVATE
   VulkanWindow::VulkanWindow
   doctest::doctest)

@@ -13,19 +13,68 @@ applications. Provides a windowed Vulkan renderer with depth, swap-chain
 recreation, persistent pipeline cache, and an ImGui frame loop — so apps can
 focus on their own geometry and UI.
 
+> **Upgrading to 0.5.0:** the ImGui context now lives as long as the
+> `Application`, which removes a class of bugs and a chunk of API:
+>
+> - **ImGui survives every swap-chain rebuild.** Resizes, present-mode switches
+>   and surface-format changes no longer tear the ImGui context down (a runtime
+>   `Mailbox` switch used to wipe window layout, docking, focus and every
+>   registered texture). `SwapchainRecreateInfo::imguiContextRebuilt` is gone —
+>   delete any code that re-registered `ImGui_ImplVulkan_AddTexture` handles in
+>   `setSwapchainRecreatedCallback`.
+> - **Style and font callbacks run exactly once**, when they are set. The style
+>   callback is applied on top of the built-in theme, so non-idempotent
+>   callbacks (`ScaleAllSizes`) no longer compound, and the theme no longer
+>   changes after a rebuild.
+> - **`Application::finalizeInit()`** brings the ImGui backends up before
+>   `run()`, so textures can be registered before the first frame (see
+>   "Application API"). Previously `ImGui_ImplVulkan_AddTexture` before `run()`
+>   crashed.
+> - **`ApplicationConfig`** is a new way to construct an `Application`; it adds
+>   the initial present mode, the ImGui texture-slot count and a validation
+>   switch. The existing constructors are unchanged.
+> - **Validation is a runtime decision**: `VULKANWINDOW_VALIDATION=1` (or
+>   `ApplicationConfig::validation`) turns the validation layer on even in a
+>   Release build of the library, `=0` turns it off in a Debug one.
+> - **`Swapchain` changes** (for code reading `getSwapchain()`): one depth image
+>   is shared by all frames, so `depthImages` / `depthAllocations` /
+>   `depthImageViews` became `depthImage` / `depthAllocation` /
+>   `depthImageView`; the resolved Vulkan present mode is exposed as
+>   `presentMode`.
+> - `setPresentMode()` no longer rebuilds the swap-chain when the request
+>   resolves to the mode already in use, and the fallback warning is printed
+>   once per requested mode.
+> - `framesInFlight` may now exceed the swap-chain image count (it used to make
+>   ImGui free vertex buffers still in use by the GPU).
+> - Several `Application` objects may be alive at once; each owns its own ImGui
+>   context.
+> - Input callbacks may throw; the exception propagates out of `run()` instead
+>   of terminating the process inside GLFW.
+> - The GLFW window's user pointer is free for the application to use.
+> - Pipeline cache: with no per-user cache directory the cache is **not
+>   persisted** (it used to fall back to the current working directory), cache
+>   locations must be absolute paths, and `vkutil::defaultPipelineCachePath()`
+>   returns `std::optional`. `ctx.pipelineCache` is internally synchronized, so
+>   it is safe to use from a loader thread.
+> - `vkutil::chooseSwapSurfaceFormat()` throws `std::invalid_argument` for an
+>   empty format list instead of reading out of bounds.
+> - Installed package: the bundled Dear ImGui archive is named
+>   `VulkanWindow_imgui` (link the `VulkanWindow::imgui` target as before), only
+>   the ImGui headers whose code is in that archive are installed, and the
+>   library is compiled against the VulkanMemoryAllocator that `find_package`
+>   found rather than the vendored copy.
+> - `vulkanwindow_add_shaders()` accepts `FLAGS` for glslc and tracks
+>   `#include`d files.
+>
 > **Upgrading to 0.4.1:** this release fixes the swap-chain-rebuild crash in
 > 0.4.0 (a rebuilt ImGui manager's backends were never initialised, so calling
 > `setPresentMode()` after startup could assert in Debug and segfault in
 > Release) and makes several documented behaviours precise:
 >
-> - `SwapchainRecreateInfo` gained `imguiContextRebuilt`. It is `true` whenever
->   the ImGui context and backends were torn down and rebuilt. Besides
->   surface-format changes, image-count and min-image-count changes (for example
->   a runtime `Mailbox` present-mode switch) also recreate the context, so this
->   flag can be true while `formatChanged` is false. The callback still fires
->   **after** the new backends are initialised; re-register any
->   `ImGui_ImplVulkan_AddTexture` handles when it is `true` (see
->   "Application API").
+> - `SwapchainRecreateInfo` gained `imguiContextRebuilt`, reporting that the
+>   ImGui context and backends were torn down and rebuilt (surface-format,
+>   image-count and min-image-count changes). *Removed again in 0.5.0, where
+>   the context is never rebuilt.*
 > - Parent-provided Dear ImGui must now be **≥ 1.92.8**: the renderer uses
 >   `IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE`, introduced in that
 >   release. The bundled submodule (1.92.9b, docking branch) is unaffected.
@@ -56,19 +105,14 @@ focus on their own geometry and UI.
 >   - `isSrgbFormat()` covers seven eight-bit formats, adding
 >     `VK_FORMAT_R8_SRGB` and `VK_FORMAT_R8G8_SRGB`.
 >   - `PipelineCacheStore` performs a real file flush on Windows (save fails if
->     the sync fails), and the no-per-user-cache-directory fallback keeps the
->     app-name namespace and sweeps stale temp files there; the cache path can
->     therefore change once on fallback setups.
+>     the sync fails). (The working-directory fallback this release tidied up
+>     was removed altogether in 0.5.0.)
 >
 > **Upgrading from 0.3.x:** `SwapchainRecreateInfo` lives in
 > `SwapchainRecreateInfo.h` instead of `VulkanRenderer.h` (0.4.0 split it out of
 > the renderer header). Consumer code that included the renderer header to name
 > the type from `setSwapchainRecreatedCallback` should include the new header,
-> which no longer pulls in GLFW. Beyond the additions listed above there are no
-> further public-surface changes; note that `SwapchainRecreateInfo` is an
-> aggregate, so code that constructs it positionally (rather than receiving it
-> from the callback) must be recompiled and account for the new
-> `imguiContextRebuilt` field.
+> which no longer pulls in GLFW.
 >
 > **Version history:** release tags through `v0.3.0` all shipped with
 > `PROJECT_VERSION` still at 0.1.0, so `find_package(VulkanWindow <version>)` did
@@ -138,7 +182,7 @@ cmake --build build --config Release
 | --- | --- | --- |
 | `VULKANWINDOW_BUILD_DEMO` | `ON` if top-level, else `OFF` | Build the `VulkanWindowDemo` executable. |
 | `VULKANWINDOW_BUILD_EXAMPLES` | `ON` if top-level, else `OFF` | Build the example executables under `examples/`. Needs `glslc` (Vulkan SDK); skipped with a message if absent. |
-| `VULKANWINDOW_BEST_PRACTICES` | `OFF` | In Debug builds, enable `VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT`. CI runs a filtered best-practices gate with this on; see "Validation and best practices". |
+| `VULKANWINDOW_BEST_PRACTICES` | `OFF` | Add `VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT` whenever validation is active (by default: Debug builds). CI runs a filtered best-practices gate with this on; see "Validation and best practices". |
 | `VULKANWINDOW_BUILD_TESTS` | `OFF` | Build the unit tests (`tests/`) plus the `VulkanWindowSwapchainRecreation` smoke binary CI runs (it needs a display, so it is not registered with ctest). Fetches doctest via `FetchContent`; needs CMake ≥ 3.18 (for `SOURCE_SUBDIR`) and network access at configure. Run with `ctest --test-dir build` (CMake ≥ 3.20) or `cd build && ctest`. |
 | `VULKANWINDOW_WARNINGS_AS_ERRORS` | `OFF` | Treat the project's own strict warning set as errors: `-Werror` with GCC/Clang, `/WX` with MSVC. Only applies to targets this project defines (never inherited by consumers); CI enables it. See "Validation and best practices". |
 | `VULKANWINDOW_INSTALL` | `OFF` | Emit install/export rules so consumers can `find_package(VulkanWindow)`. Requires `find_package(glfw3 CONFIG)` and `find_package(VulkanMemoryAllocator CONFIG)`; GLFW/VMA come from those packages instead of the vendored submodules, but the bundled Dear ImGui is still built from `deps/ImGui` and installed with the package. A parent-supplied `imgui` target is rejected at configure time (it cannot be exported); see "Using as a library". |
@@ -198,6 +242,22 @@ tells you whether `glslc` was located (guard the call with it if shaders are
 optional); override discovery with `-DVULKANWINDOW_GLSLC=/path/to/glslc`. The
 triangle example uses this exact helper.
 
+Pass extra `glslc` options with `FLAGS`, and choose where the generated files
+go with `OUTPUT_DIR`:
+
+```cmake
+vulkanwindow_add_shaders(my_app
+  ${CMAKE_CURRENT_SOURCE_DIR}/shader.vert
+  ${CMAKE_CURRENT_SOURCE_DIR}/shader.frag
+  FLAGS -O -I ${CMAKE_CURRENT_SOURCE_DIR}/shaders -DUSE_FOG=1)
+```
+
+Files a shader `#include`s are tracked, so editing one rebuilds the shaders
+that use it (CMake ≥ 3.21; with older CMake only the shader file itself is a
+dependency). Each generated file is named after its shader's file name, so two
+shaders with the same file name in one call are rejected — give them distinct
+names or use separate calls with their own `OUTPUT_DIR`.
+
 ### Resource helpers
 
 `#include "VulkanResources.h"` for `vkutil::` helpers that cover the buffer
@@ -226,6 +286,10 @@ vkutil::flushMapped(ctx.allocator, ubuf);  // before the submit that reads it
 vkutil::destroyBuffer(ctx.allocator, vbuf);
 vkutil::destroyBuffer(ctx.allocator, ubuf);
 ```
+
+`ctx.pipelineCache` is an ordinary, internally synchronized `VkPipelineCache`:
+pass it to your own `vkCreate*Pipelines` calls, from any thread (compiling
+pipelines on a loader thread while the main thread renders is fine).
 
 Also provides `beginSingleTimeCommands` / `endSingleTimeCommands` for your own
 one-shot GPU work (copies, layout transitions). `createDeviceLocalBuffer`
@@ -334,7 +398,7 @@ cmake --install build --config Release
 
 ```cmake
 # consumer
-find_package(VulkanWindow 0.4 CONFIG REQUIRED)
+find_package(VulkanWindow 0.5 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE VulkanWindow::VulkanWindow)
 ```
 
@@ -346,24 +410,54 @@ findable on the consumer's `CMAKE_PREFIX_PATH` (system packages, vcpkg, Conan,
 parent-supplied `imgui` target cannot be exported, so combining it with
 `VULKANWINDOW_INSTALL=ON` is rejected with a configure error.
 
+Two details of the install tree:
+
+- The library is compiled against the VulkanMemoryAllocator that
+  `find_package` found — the same headers your project then includes — not
+  against the vendored submodule.
+- Dear ImGui is exported as `VulkanWindow::imgui`, but its archive is installed
+  as `VulkanWindow_imgui` (`libVulkanWindow_imgui.a`) so it cannot collide with
+  another Dear ImGui package in the same prefix. Only the headers of what that
+  archive contains are installed: the core headers, the GLFW and Vulkan
+  backends, and `imgui_stdlib.h`.
+
 ## Application API
+
+Construct an `Application` with no arguments (800×600, resizable), with the
+positional shorthand `Application(width, height, resizable, title,
+framesInFlight, formatPreference)`, or — for every setting — with an
+`ApplicationConfig`:
+
+```cpp
+ApplicationConfig config;
+config.title = "My App";          // also names the pipeline-cache directory
+config.width = 1280;
+config.height = 720;
+config.presentMode = PresentMode::Mailbox;      // initial present mode
+config.framesInFlight = 3;
+config.surfaceFormat = SurfaceFormatPreference::Srgb;
+config.imguiTextureSlots = 256;   // ImGui_ImplVulkan_AddTexture budget
+config.validation = ValidationMode::Enabled;    // see "Runtime validation"
+Application app(config);
+```
 
 | Method | Purpose |
 | --- | --- |
 | `run()` | Enter the frame loop; returns when the window closes (or after `VULKANWINDOW_MAX_FRAMES` frames). |
+| `finalizeInit()` | Bring up the ImGui GLFW + Vulkan backends now instead of at the start of `run()`. Needed only when you use the backend before the first frame — typically `ImGui_ImplVulkan_AddTexture`. Set any `io.ConfigFlags` the backends read (e.g. multi-viewport) first. Idempotent. |
 | `setUICallback(fn)` | Invoked each frame between `ImGui::NewFrame()` and `ImGui::Render()` for app ImGui draws. |
 | `setRenderCallback(fn)` | Invoked inside the render pass, before ImGui, with the command buffer + swap-chain extent for app geometry. |
-| `setStyleCallback(fn)` | Replaces the built-in ImGui dark theme. Applied immediately, and again before each rebuilt ImGui context's backends are initialised (so `io.ConfigFlags` set here are honoured on every context). |
-| `setFontCallback(fn)` | Loads custom fonts into ImGui's atlas (`ImGui::GetIO().Fonts->AddFontFromFileTTF(...)`). Applied immediately, exactly once per ImGui context, and re-applied after an ImGui-context rebuild, so fonts persist. |
-| `setSwapchainRecreatedCallback(fn)` | Fired after a swap-chain rebuild (resize / present-mode / format change) with a `SwapchainRecreateInfo`. Device is idle; rebuild format-/extent-dependent resources here. When `info.imguiContextRebuilt` is true the ImGui context **and backends** were torn down and recreated (a surface-format, image-count, or min-image-count change — e.g. a runtime `Mailbox` switch), so ImGui texture handles (e.g. the `VkDescriptorSet` from `ImGui_ImplVulkan_AddTexture`) are destroyed with it and must be re-registered here. |
+| `setStyleCallback(fn)` | Customises the ImGui style. Invoked exactly once, immediately, on top of the built-in dark theme — so it may do non-idempotent things like `ScaleAllSizes`. Call it before `run()` when it sets `io.ConfigFlags` the backends read at start-up. An empty function restores the built-in theme. |
+| `setFontCallback(fn)` | Loads custom fonts into ImGui's atlas (`ImGui::GetIO().Fonts->AddFontFromFileTTF(...)`). Invoked exactly once, immediately; the fonts persist for the app's lifetime. |
+| `setSwapchainRecreatedCallback(fn)` | Fired after a swap-chain rebuild (resize / present-mode / format change) with a `SwapchainRecreateInfo`. Device is idle; rebuild format-/extent-dependent resources here. Nothing ImGui-related needs redoing: the ImGui context, its fonts and every `ImGui_ImplVulkan_AddTexture` handle survive a rebuild. |
 | `setClearColor(r, g, b, a)` | RGBA colour cleared at frame start. Presented verbatim with the default `Unorm` surface (matches ImGui's colours); treated as linear and GPU-encoded with an `Srgb` surface. Default is opaque black. |
-| `setPresentMode(mode)` | Switch between `Vsync` / `Mailbox` / `Immediate` at runtime; triggers a swap-chain rebuild on the next frame. No-op if the mode already matches. A request can still fall back to FIFO if the surface doesn't support it (a warning is printed once per process), and if the rebuild changes the image count the ImGui context is rebuilt too — see `imguiContextRebuilt`. |
-| `setKeyCallback(fn)` | GLFW key events. ImGui's chained handlers continue to fire. |
-| `setCursorPosCallback(fn)` / `setMouseButtonCallback(fn)` / `setScrollCallback(fn)` / `setCharCallback(fn)` | Other input events. |
+| `setPresentMode(mode)` | Switch between `Vsync` / `Mailbox` / `Immediate` at runtime; triggers a swap-chain rebuild on the next frame. A mode the surface doesn't support falls back to FIFO (a warning is printed once per requested mode); when the request resolves to the mode already in use, nothing is rebuilt. ImGui state is unaffected either way. |
+| `setKeyCallback(fn)` | GLFW key events. ImGui's chained handlers continue to fire. The callback may throw; the exception propagates out of `run()`. |
+| `setCursorPosCallback(fn)` / `setMouseButtonCallback(fn)` / `setScrollCallback(fn)` / `setCharCallback(fn)` | Other input events; same rules. |
 | `getContext()` | Read-only `const VulkanContext &` — device, physical device, queues, VMA allocator, pipeline cache. |
-| `getSwapchain()` | Read-only `const Swapchain &` — render pass, extent, colour/depth formats, image views, framebuffers. |
-| `getWindow()` | Raw `GLFWwindow *`, valid for the app's lifetime — for GLFW calls that need the window (e.g. `glfwSetWindowShouldClose`, monitor queries). |
-| `getPresentMode()` | The preferred (requested) present mode. Note this is the request, not the mode the swap-chain actually got: `getSwapchain()` doesn't expose the resolved mode, and a request can fall back to FIFO (a warning is printed once per process when that happens). |
+| `getSwapchain()` | Read-only `const Swapchain &` — render pass, extent, colour/depth formats, resolved present mode, image views, the shared depth image, framebuffers. |
+| `getWindow()` | Raw `GLFWwindow *`, valid for the app's lifetime — for GLFW calls that need the window (e.g. `glfwSetWindowShouldClose`, monitor queries). Its user pointer is yours to use. Don't install GLFW callbacks on it yourself — that replaces the library's and ImGui's; use the `set*Callback` methods. |
+| `getPresentMode()` | The preferred (requested) present mode. The mode the swap-chain actually runs is `getSwapchain().presentMode` (a `VkPresentModeKHR`), which differs when the request fell back to FIFO. |
 | `getFramesInFlight()` | Frames queued ahead of the GPU; size per-frame resources by this. |
 | `getCurrentFrameIndex()` | In-flight slot being recorded; valid during `setRenderCallback`. Index per-frame resources with it. |
 
@@ -371,6 +465,35 @@ ImGui's GLFW backend chains alongside the user's callbacks, so events ImGui
 consumed (text input into a focused widget, mouse over a window) fire on both
 paths. If the app should ignore those, filter on
 `ImGui::GetIO().WantCaptureKeyboard` / `WantCaptureMouse`.
+
+The ImGui context is created with the `Application` and lives exactly as long
+as it does — no swap-chain rebuild recreates it — so you can also configure
+ImGui directly (`ImGui::GetStyle()`, `ImGui::GetIO()`) once the `Application`
+exists. A surface-format change (sRGB ↔ UNORM) re-applies the built-in theme
+if no style callback is set, so a `GetStyle()` edit that must survive one
+belongs in `setStyleCallback`. To show your own images in ImGui, register them
+after `finalizeInit()`; the handles stay valid until you remove them:
+
+```cpp
+#include <imgui_impl_vulkan.h>
+
+Application app;
+app.finalizeInit();  // ImGui backends are up from here on
+VkDescriptorSet icon = ImGui_ImplVulkan_AddTexture(
+    tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+app.setUICallback([&] {
+  ImGui::Image(reinterpret_cast<ImTextureID>(icon), {64, 64});
+});
+app.run();
+ImGui_ImplVulkan_RemoveTexture(icon);  // before destroying tex / the app
+```
+
+At most `ApplicationConfig::imguiTextureSlots` (default 100) textures can be
+registered at once.
+
+Several `Application` objects can be alive at the same time; each has its own
+window, device and ImGui context. ImGui calls made outside the callbacks act on
+the `Application` that was constructed or run most recently.
 
 The bundled `imgui` target compiles `imgui_stdlib` and puts it on the include
 path, so `#include "imgui_stdlib.h"` and `ImGui::InputText(label, &std::string)`
@@ -382,9 +505,9 @@ window. The vendored ImGui Vulkan backend emits a validation error on that path
 ([ocornut/imgui#9496](https://github.com/ocornut/imgui/issues/9496)), which
 aborts the process whenever `VULKANWINDOW_VALIDATION_ABORT` is set.
 
-To opt in once the backend is patched or upgraded, set the flag from a style
-callback — the style is applied before the ImGui backends are initialised (see
-"Application API"):
+To opt in once the backend is patched or upgraded, set the flag before the
+ImGui backends are initialised — that is, before `run()` or `finalizeInit()`.
+A style callback runs immediately when it is set, so this does it:
 
 ```cpp
 Application app;
@@ -471,16 +594,10 @@ app.setSwapchainRecreatedCallback([&](const SwapchainRecreateInfo &info) {
   if (info.formatChanged) {
     // Render pass changed — recreate pipelines against app.getSwapchain().renderPass.
   }
-  if (info.imguiContextRebuilt) {
-    // ImGui context + backends were rebuilt (format / image-count /
-    // min-image-count change). Re-register handles from
-    // ImGui_ImplVulkan_AddTexture here; fonts set via setFontCallback are
-    // re-applied automatically. The new backends are already initialised, so
-    // calling ImGui from this callback is safe.
-  }
   if (info.imageCountChanged) { /* resize per-image resources */ }
   // info.extent is the new size; with dynamic viewport+scissor a plain resize
-  // needs no pipeline work at all.
+  // needs no pipeline work at all. ImGui needs nothing: its context, fonts and
+  // registered textures are untouched by a rebuild.
 });
 ```
 
@@ -489,9 +606,10 @@ app.setSwapchainRecreatedCallback([&](const SwapchainRecreateInfo &info) {
 ```
 Application
 ├── Window                  GLFW window + input/resize forwarding
-└── VulkanRenderer          per-frame loop, swap-chain, render pass, depth
+└── VulkanRenderer          per-frame loop, command buffers, sync objects
     ├── VulkanContext       instance/device/queues/allocator/pipeline cache
-    └── ImGuiManager        imgui_impl_vulkan + imgui_impl_glfw + descriptor pool
+    ├── Swapchain           swap-chain, image views, render pass, depth, framebuffers
+    └── ImGuiManager        ImGui context + imgui_impl_vulkan + imgui_impl_glfw
 ```
 
 - **`VulkanContext`** owns long-lived Vulkan state that doesn't depend on the
@@ -502,44 +620,66 @@ Application
   the cache-header device check, and the crash-safe temp-then-rename write
   (with a real file sync on Windows) — which is deliberately free of Vulkan
   handles so it can be unit-tested without a GPU. If no per-user cache directory
-  is available the cache falls back to
-  `<current_path>/<appName>/pipeline_cache.bin`, keeping the same per-app
-  namespace. `VulkanContext` keeps only the two `vk*PipelineCache` calls around
-  it.
-- **`VulkanRenderer`** owns the swap-chain, depth attachment, render pass,
-  framebuffers, command pool/buffers, sync primitives, and `ImGuiManager`.
-  Handles resize via `recreateSwapChain()`. When a rebuild changes the render
-  pass, image count, or min image count, it destroys and recreates the
-  `ImGuiManager` and re-initialises its backends before firing
-  `setSwapchainRecreatedCallback` (`imguiContextRebuilt`).
-- **`ImGuiManager`** is the only translation unit that touches
+  is available (`%LOCALAPPDATA%`, `~/Library/Caches`, `$XDG_CACHE_HOME` or
+  `~/.cache`, each of which must be an absolute path) the cache is simply not
+  persisted: there is no fallback to the current working directory, because the
+  blob read back is handed to the driver. `VulkanContext` keeps only the two
+  `vk*PipelineCache` calls around it. Validation is decided here at run time
+  (see "Runtime validation").
+- **`Swapchain`** owns the swap-chain and everything keyed to it: image views,
+  the render pass, the depth attachment and the framebuffers. There is a single
+  depth image, shared by every frame — the render pass's external dependency
+  orders one frame's depth clear after the previous frame's depth writes, so a
+  depth image per swap-chain image would only cost memory. It records the
+  present mode it actually resolved to (`presentMode`).
+- **`VulkanRenderer`** owns the command pool/buffers, sync primitives, the
+  `Swapchain` and the `ImGuiManager`, and runs the frame. It rebuilds the
+  swap-chain via `recreateSwapChain()`, then fires
+  `setSwapchainRecreatedCallback`. `ImGuiManager` is *not* rebuilt with it: an
+  extent, image-count or present-mode change needs no ImGui work, and a
+  surface-format change only swaps ImGui's main pipeline for one compiled
+  against the new render pass.
+- **`ImGuiManager`** owns the ImGui context for the renderer's whole lifetime
+  and is the only translation unit that touches
   `imgui_impl_*`. ImGui docking is enabled; ImGui *multi-viewport* (detaching a
   window into its own OS window) is off by default because the vendored ImGui
   Vulkan backend emits a validation error on that path
   ([ocornut/imgui#9496](https://github.com/ocornut/imgui/issues/9496)). It is
-  re-enabled by setting `ImGuiConfigFlags_ViewportsEnable` from a style
-  callback — see "Application API" for the ordering rules and the Wayland
-  caveat. Backend `VkResult` failures are logged to stderr rather than ignored.
+  re-enabled by setting `ImGuiConfigFlags_ViewportsEnable` before the backends
+  are initialised — see "Application API" for the ordering rules and the
+  Wayland caveat. Backend `VkResult` failures are logged to stderr rather than
+  ignored.
 
 ## Validation and best practices
 
 The project ships its own enforcement layer so correctness and quality
 regressions show up as red builds rather than code-review trivia.
 
-### Runtime validation (Debug builds)
+### Runtime validation
 
-Debug builds enable the Khronos validation layer
-(`VK_LAYER_KHRONOS_validation`) plus **synchronization validation** through
-`VK_EXT_validation_features` automatically — no extra option needed (if the
-layer is not installed, a warning is printed and the build continues without
-validation). Validation messages go to stderr; `VULKANWINDOW_VALIDATION_ABORT=1`
-makes any error-severity message abort the process, which is how the smoke jobs
-turn validation problems into job failures. Release builds compile validation
-out.
+Whether the Khronos validation layer (`VK_LAYER_KHRONOS_validation`, with
+**synchronization validation** through `VK_EXT_validation_features`) is
+requested is decided when the `Application` is constructed:
+
+1. `ApplicationConfig::validation` set to `ValidationMode::Enabled` or
+   `Disabled` decides it outright.
+2. Otherwise (`ValidationMode::Default`) the `VULKANWINDOW_VALIDATION`
+   environment variable decides when it is set: `0` turns validation off, any
+   other non-empty value turns it on.
+3. Otherwise validation is on when the **library** was built without `NDEBUG`
+   (a Debug build) and off in Release.
+
+So a Debug build validates out of the box, and an installed Release build of
+the library can still be run under validation with `VULKANWINDOW_VALIDATION=1`
+— nothing needs recompiling. If the layer is requested but not installed, a
+warning is printed and the app continues without it. Validation messages go to
+stderr; `VULKANWINDOW_VALIDATION_ABORT=1` makes any error-severity message abort
+the process, which is how the smoke jobs turn validation problems into job
+failures.
 
 `VULKANWINDOW_BEST_PRACTICES=ON` additionally enables
-`VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT` in Debug builds. Four warning
-classes are expected and allowlisted; everything else is fatal:
+`VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT` whenever validation is active.
+Four warning classes are expected and allowlisted; everything else is fatal:
 
 1. The vendored Dear ImGui Vulkan backend backs each small buffer/image with its
    own `vkAllocateMemory` call (it does not use VMA), which the layer reports as
@@ -553,11 +693,12 @@ classes are expected and allowlisted; everything else is fatal:
    returned. …`). The renderer handles it by immediately recreating the swap
    chain, so only a couple appear and the log is clean again; it is not project
    misuse and is unavoidable while exercising resize.
-3. Debug builds must enable `VK_EXT_debug_utils` (to deliver validation messages)
-   and `VK_EXT_validation_features` (for synchronization/best-practices
-   validation), which newer validation layers flag as debugging-only/special-use
-   and deprecated (in favour of `VK_EXT_layer_settings`). Both are inherent to
-   enabling validation in Debug builds, not project misuse.
+3. Running under validation means enabling `VK_EXT_debug_utils` (to deliver
+   validation messages) and `VK_EXT_validation_features` (for
+   synchronization/best-practices validation), which newer validation layers
+   flag as debugging-only/special-use and deprecated (in favour of
+   `VK_EXT_layer_settings`). Both are inherent to enabling validation, not
+   project misuse.
 4. The command pool uses `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT` with
    one pool shared by the in-flight frame slots, resetting each slot's command
    buffer individually; the layer suggests resetting the whole pool as a
@@ -616,17 +757,23 @@ warnings into project translation units.
 
 CI also runs `clang-format-18 --dry-run --Werror` over `source/`, `examples/` and
 `tests/` (pinned so formatting doesn't drift with runner images), `clang-tidy`
-(LLVM 18 on the runner, `-warnings-as-errors='*'`) over the library sources, and
-shellcheck over the scripts in `.github/scripts/`. The CMake options table above
-is the configuration surface for the options mentioned here.
+(LLVM 18 on the runner, `-warnings-as-errors='*'`) over the library sources,
+shellcheck over the scripts in `.github/scripts/`, and the self-test of the
+best-practices log classifier (`check-best-practices-output.sh --self-test`).
+The CMake options table above is the configuration surface for the options
+mentioned here.
 
 ## CI
 
 GitHub Actions runs eight jobs — `windows`, `linux`, `install-check`, `smoke`,
 `sanitizers`, `macos`, `macos-smoke`, and `release`. Release configurations are
-built on `windows-latest`, `ubuntu-latest`, and `macos-latest` (the macOS build compiles
-the `VK_KHR_portability_*` paths; the macOS smoke job then runs against the
-Homebrew Vulkan loader + MoltenVK). The Linux job is the gate for `clang-format`
+built on Windows, Linux and macOS (the macOS build compiles the
+`VK_KHR_portability_*` paths; the macOS smoke job then runs against the
+Homebrew Vulkan loader + MoltenVK). The Linux jobs are pinned to `ubuntu-24.04`
+because their gates depend on what that image ships (`clang-format-18`,
+clang-tidy 18, the 1.3.275 Vulkan headers, lavapipe); the Windows and macOS jobs
+use the `-latest` images, since they install a rolling toolchain regardless.
+Third-party actions are pinned to commit SHAs. The Linux job is the gate for `clang-format`
 (pinned to `clang-format-18`, `--Werror`), `clang-tidy` (with
 `-warnings-as-errors='*'`), shellcheck over the extracted CI scripts, and the
 **unit tests** (`ctest`, with Mesa **lavapipe** as the ICD and the Khronos
@@ -657,12 +804,28 @@ none is present; the Linux CI runner installs Mesa **lavapipe** (software Vulkan
 and routes the loader to it via `VK_ICD_FILENAMES`. They complement the smoke
 tests, which exercise the full application GPU path.
 
+The same suite is also run on macOS and on Windows (there only when the Vulkan
+loader DLL is available on the runner; otherwise the tests are still compiled
+and the step says so) with the GPU-resource tests skipped. Its purpose there is
+the code that differs per platform — the cache
+directory (`%LOCALAPPDATA%`, `~/Library/Caches`), the file sync, and the
+replace-on-rename behind the pipeline-cache store — which the Linux job cannot
+reach. A test notes (as a warning, not a failure) when the Vulkan headers are
+newer than the `VkResult` name table, so a headers update never breaks the
+build by itself.
+
 The two **smoke-test** jobs build a Debug configuration (validation layers and
-synchronization validation compiled in, unit tests enabled) and run the demo,
+synchronization validation on, unit tests enabled) and run the demo,
 both examples, and the `VulkanWindowSwapchainRecreation` regression test
-(present-mode switches at frames 10/20/30, asserting the rebuild flags) headlessly
 with validation errors made fatal: one on Linux under Mesa **lavapipe** (software
-Vulkan) inside `xvfb`, one on macOS under **MoltenVK**. The Linux smoke job also
+Vulkan) inside `xvfb`, one on macOS under **MoltenVK**. The regression test
+resizes the window and switches present mode at runtime, and asserts that the
+rebuild flags are right, that a switch rebuilds the swap-chain only when the
+resolved mode changes, and that ImGui state survives all of it — the context, a
+texture registered before `run()`, and style/font callbacks that ran exactly
+once. Set `VULKANWINDOW_TEST_HEADLESS=1` to run it locally without a window
+(GLFW's null platform; needs a driver whose headless surface supports
+swap-chains, e.g. recent Mesa). The Linux smoke job also
 builds a second Debug configuration with `VULKANWINDOW_BEST_PRACTICES=ON` and runs
 the demo plus the recreation test through the filtered best-practices gate
 described above. This catches runtime regressions — invalid API usage,
@@ -682,5 +845,6 @@ build/install jobs.
 | Variable | Effect |
 | --- | --- |
 | `VULKANWINDOW_MAX_FRAMES` | Render this many frames then exit cleanly (0 status). Unset or `0` runs until the window is closed. Parsing is strict: malformed values (trailing garbage, negative) are rejected and treated as unset (unlimited). |
-| `VULKANWINDOW_VALIDATION_ABORT` | When set (non-empty, non-`0`), abort the process with a non-zero status on any validation **error** or sync-validation hazard. Debug builds only — validation isn't compiled into Release. Warnings (incl. best-practices) never abort. |
+| `VULKANWINDOW_VALIDATION` | Turn the validation layer on (any non-empty value except `0`) or off (`0`) regardless of the build type — e.g. to validate against an installed Release build of the library. Unset: on in Debug builds, off in Release. `ApplicationConfig::validation` set to `Enabled`/`Disabled` overrides it. |
+| `VULKANWINDOW_VALIDATION_ABORT` | When set (non-empty, non-`0`), abort the process with a non-zero status on any validation **error** or sync-validation hazard. Only has an effect while validation is active. Warnings (incl. best-practices) never abort. |
 | `VULKANWINDOW_DEVICE_INDEX` | Force a physical-device enumeration index instead of auto-scoring (testing / multi-GPU). Honoured only when the index is in range and that device is suitable: negative, non-numeric, malformed, or out-of-range values silently fall back to auto-scoring, while an in-range index whose device is unsuitable fails device creation with `Failed to find a suitable GPU`. |

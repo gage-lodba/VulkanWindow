@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include "RendererTypes.h"
@@ -124,6 +125,20 @@ TEST_CASE("chooseSwapSurfaceFormat ignores matches in the wrong colour space") {
       vkutil::chooseSwapSurfaceFormat(avail, SurfaceFormatPreference::Unorm);
   CHECK(chosen.format == avail[0].format);
   CHECK(chosen.colorSpace == avail[0].colorSpace);
+}
+
+TEST_CASE("chooseSwapSurfaceFormat rejects an empty format list") {
+  // An empty list is what a failed surface query looks like (surface or device
+  // lost while the swap-chain is being rebuilt). There is nothing to choose
+  // from, and indexing the list would read out of bounds, so the selector must
+  // refuse loudly for either preference.
+  const std::vector<VkSurfaceFormatKHR> none;
+  CHECK_THROWS_AS((void)vkutil::chooseSwapSurfaceFormat(
+                      none, SurfaceFormatPreference::Unorm),
+                  std::invalid_argument);
+  CHECK_THROWS_AS((void)vkutil::chooseSwapSurfaceFormat(
+                      none, SurfaceFormatPreference::Srgb),
+                  std::invalid_argument);
 }
 
 // ---- chooseSwapPresentMode --------------------------------------------------

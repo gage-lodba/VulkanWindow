@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 
 namespace vkutil {
 
@@ -31,6 +32,14 @@ auto sanitizeCacheName(std::string_view name) -> std::string {
 auto chooseSwapSurfaceFormat(const std::vector<VkSurfaceFormatKHR> &available,
                              SurfaceFormatPreference preference)
     -> VkSurfaceFormatKHR {
+  // An empty list means the surface query failed (or the surface has no
+  // presentation engine); there is nothing to choose from and nothing sensible
+  // to invent, so fail loudly rather than index an empty vector below.
+  if (available.empty()) {
+    throw std::invalid_argument(
+        "chooseSwapSurfaceFormat: the surface format list must not be empty");
+  }
+
   // Prefer 32-bit BGRA then RGBA in the requested encoding, all in the standard
   // sRGB-nonlinear display colour space. UNORM is the default so ImGui's
   // (non-gamma-corrected) colours present verbatim; SRGB is the opt-in for apps

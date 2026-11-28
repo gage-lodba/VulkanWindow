@@ -15,10 +15,10 @@ namespace vkutil {
 /// VK_HEADER_VERSION so it still compiles against, and maps every value of,
 /// older headers back to Vulkan 1.3.204 (38 values; 1.3.275 has 47). Returns
 /// "VK_RESULT_<unknown>" only for result codes introduced after the mapping was
-/// last extended; the unit test's header-version static_assert flags a Vulkan
-/// headers bump so the mapping can be updated. The returned strings are the
-/// current (Vulkan 1.4) canonical spellings; aliases share one numeric value
-/// and therefore one string.
+/// last extended; a unit test warns (without failing) when the Vulkan headers
+/// are newer than the mapping, so it can be updated. The returned strings are
+/// the current (Vulkan 1.4) canonical spellings; aliases share one numeric
+/// value and therefore one string.
 auto vkResultString(VkResult r) -> const char*;
 
 /// Throw std::runtime_error if `r != VK_SUCCESS`, formatted as

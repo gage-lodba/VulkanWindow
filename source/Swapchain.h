@@ -23,7 +23,7 @@ enum class SurfaceFormatPreference;
 /// Resize handling: call `recreate()` with the (possibly unchanged) preferred
 /// present mode. The returned struct flags whether the format or image count
 /// changed; the caller uses those to decide whether to rebuild downstream
-/// state (the ImGui Vulkan backend pins ImageCount at init).
+/// state (anything built against the render pass, per-image resources).
 class Swapchain {
  public:
   struct RecreateResult {
@@ -31,8 +31,8 @@ class Swapchain {
     bool imageCountChanged{false};
     /// When `formatChanged` is true, the old render-pass handle is preserved
     /// here so the caller can tear down anything that pinned it (e.g. the
-    /// ImGui Vulkan backend) before destroying it. The caller MUST call
-    /// vkDestroyRenderPass on this handle, then it's done. VK_NULL_HANDLE
+    /// ImGui Vulkan backend's pipeline) before destroying it. The caller MUST
+    /// call vkDestroyRenderPass on this handle, then it's done. VK_NULL_HANDLE
     /// when no rebuild was needed.
     VkRenderPass oldRenderPassToDestroy{VK_NULL_HANDLE};
   };
@@ -51,6 +51,12 @@ class Swapchain {
   /// framebuffer and will throw on a bad extent. Pre-flight that yourself.
   auto recreate(PresentMode preferred) -> RecreateResult;
 
+  /// The Vulkan present mode `preferred` would resolve to against the surface
+  /// right now (FIFO when the preferred mode isn't offered). Compare with
+  /// `presentMode` to tell whether a rebuild would actually change anything.
+  [[nodiscard]] auto resolvePresentMode(PresentMode preferred) const
+      -> VkPresentModeKHR;
+
   VkSwapchainKHR swapChain{VK_NULL_HANDLE};
   std::vector<VkImage> images;
   std::vector<VkImageView> imageViews;
@@ -58,16 +64,21 @@ class Swapchain {
   uint32_t minImageCount{0};
   VkFormat imageFormat{};
   VkExtent2D extent{};
+  /// The present mode the swap-chain was actually created with. May differ
+  /// from the preference handed to the constructor / recreate() when that mode
+  /// isn't supported by the surface (the fallback is FIFO).
+  VkPresentModeKHR presentMode{VK_PRESENT_MODE_FIFO_KHR};
 
   VkRenderPass renderPass{VK_NULL_HANDLE};
 
-  // Depth attachments owned by the swap-chain (resolution must match). One per
-  // swap-chain image, indexed by the acquired image index: concurrent
-  // in-flight frames always hold distinct image indices, so a per-image depth
-  // buffer guarantees no two overlapping frames write the same depth image.
-  std::vector<VkImage> depthImages;
-  std::vector<VmaAllocation> depthAllocations;
-  std::vector<VkImageView> depthImageViews;
+  // Depth attachment owned by the swap-chain (resolution must match). A single
+  // image shared by every frame: the render pass's EXTERNAL -> 0 dependency
+  // (see createRenderPass) orders each frame's depth clear after the previous
+  // frame's depth writes, so overlapping in-flight frames cannot race on it —
+  // and there is no need to pay for one depth image per swap-chain image.
+  VkImage depthImage{VK_NULL_HANDLE};
+  VmaAllocation depthAllocation{VK_NULL_HANDLE};
+  VkImageView depthImageView{VK_NULL_HANDLE};
   VkFormat depthFormat{VK_FORMAT_UNDEFINED};
 
  private:
@@ -77,7 +88,7 @@ class Swapchain {
   void createRenderPass();
   void createFramebuffers();
   // Destroy the swap-chain-keyed resources (framebuffers, image views, depth
-  // images/views) shared by recreate() and cleanup(). Leaves the render pass
+  // image/view) shared by recreate() and cleanup(). Leaves the render pass
   // and swap-chain handle untouched.
   void destroyImageResources();
   void cleanup();
@@ -93,4 +104,8 @@ class Swapchain {
   // and reused on every recreate() so the format choice is stable across
   // resizes.
   SurfaceFormatPreference formatPreference;
+  // One bit per PresentMode value whose fallback to FIFO has already been
+  // reported, so the warning appears once per requested mode rather than on
+  // every resize.
+  uint32_t reportedPresentFallbacks{0};
 };

@@ -130,23 +130,33 @@ auto isPipelineCacheAcceptable(std::span<const std::byte> data,
 }
 
 auto defaultCacheDir() -> std::optional<fs::path> {
+  // Only an absolute location counts. An empty or relative value would resolve
+  // against whatever directory the process happened to be started in — not a
+  // per-user cache at all — and the XDG base-directory spec says a relative
+  // XDG_CACHE_HOME must be ignored.
+  const auto absoluteDir = [](const char *value) -> std::optional<fs::path> {
+    if (value == nullptr || value[0] == '\0') return std::nullopt;
+    fs::path dir(value);
+    if (!dir.is_absolute()) return std::nullopt;
+    return dir;
+  };
+
 #if defined(_WIN32)
-  if (const char *localAppData = std::getenv("LOCALAPPDATA")) {
-    return fs::path(localAppData);
-  }
+  return absoluteDir(std::getenv("LOCALAPPDATA"));
 #elif defined(__APPLE__)
-  if (const char *home = std::getenv("HOME")) {
-    return fs::path(home) / "Library" / "Caches";
+  if (const auto home = absoluteDir(std::getenv("HOME"))) {
+    return *home / "Library" / "Caches";
   }
-#else
-  if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0] != '\0') {
-    return fs::path(xdg);
-  }
-  if (const char *home = std::getenv("HOME")) {
-    return fs::path(home) / ".cache";
-  }
-#endif
   return std::nullopt;
+#else
+  if (auto xdg = absoluteDir(std::getenv("XDG_CACHE_HOME"))) {
+    return xdg;
+  }
+  if (const auto home = absoluteDir(std::getenv("HOME"))) {
+    return *home / ".cache";
+  }
+  return std::nullopt;
+#endif
 }
 
 auto pipelineCachePathIn(const fs::path &dir,
@@ -154,17 +164,17 @@ auto pipelineCachePathIn(const fs::path &dir,
   return dir / appName / "pipeline_cache.bin";
 }
 
-auto defaultPipelineCachePath(const std::string &appName) -> fs::path {
+auto defaultPipelineCachePath(const std::string &appName)
+    -> std::optional<fs::path> {
   if (const auto dir = defaultCacheDir()) {
     return pipelineCachePathIn(*dir, appName);
   }
-  // No platform cache location: fall back to a namespaced subdirectory of the
-  // current working directory rather than a single shared "pipeline_cache.bin".
-  // Keeping the app-name segment means two apps started from the same
-  // directory don't overwrite each other's cache, and it gives the temp files
-  // written by writeFileAtomically() a real parent directory so load()'s stale
-  // temp sweep can find them.
-  return fs::current_path() / appName / "pipeline_cache.bin";
+  // No per-user cache location: report that instead of inventing one. The
+  // obvious fallback — the current working directory — is not ours to use: the
+  // blob read back from there is handed to the driver, and a directory the
+  // user merely happened to start the program in may be shared or writable by
+  // others. The caller simply runs without persistence.
+  return std::nullopt;
 }
 
 void sweepStaleTemps(const fs::path &target, std::chrono::seconds staleAfter) {
@@ -223,8 +233,12 @@ auto writeFileAtomically(const fs::path &path,
     if (!file.is_open()) return false;
     file.write(reinterpret_cast<const char *>(data.data()),
                static_cast<std::streamsize>(data.size()));
-    if (!file.good()) {
-      file.close();
+    // Close explicitly and check afterwards: a small blob only reaches the OS
+    // when the stream's buffer is flushed by close(), so a full disk or an I/O
+    // error can surface there rather than in write(). Letting the destructor
+    // close the file would swallow that and publish a truncated cache.
+    file.close();
+    if (file.fail()) {
       fs::remove(tmpPath, ec);
       return false;
     }

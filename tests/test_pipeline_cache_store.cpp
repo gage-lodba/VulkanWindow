@@ -14,6 +14,12 @@
 
 #include "PipelineCacheStore.h"
 
+#if !defined(_WIN32)
+#include <sys/resource.h>
+
+#include <csignal>
+#endif
+
 // The pipeline-cache persistence logic lives in PipelineCacheStore precisely so
 // it can be tested here: none of these cases needs a Vulkan instance, a
 // device, a window, or a display. Before the split this logic was unreachable
@@ -168,6 +174,40 @@ class ScopedCurrentPath {
   fs::path previous_;
 };
 
+#if !defined(_WIN32)
+/// Caps the size of any file this process may write, for the lifetime of the
+/// object — the only portable way to make a file write fail on demand without
+/// a full disk. Exceeding the limit normally raises SIGXFSZ, whose default
+/// action kills the process, so the signal is ignored while the limit is in
+/// force and the write fails with EFBIG instead.
+class ScopedFileSizeLimit {
+ public:
+  explicit ScopedFileSizeLimit(rlim_t bytes)
+      : previousHandler_(std::signal(SIGXFSZ, SIG_IGN)) {
+    if (getrlimit(RLIMIT_FSIZE, &previous_) != 0) return;
+    rlimit limited = previous_;
+    limited.rlim_cur = bytes;
+    active_ = setrlimit(RLIMIT_FSIZE, &limited) == 0;
+  }
+  ~ScopedFileSizeLimit() {
+    if (active_) setrlimit(RLIMIT_FSIZE, &previous_);
+    std::signal(SIGXFSZ, previousHandler_);
+  }
+  ScopedFileSizeLimit(const ScopedFileSizeLimit &) = delete;
+  auto operator=(const ScopedFileSizeLimit &) -> ScopedFileSizeLimit & = delete;
+  ScopedFileSizeLimit(ScopedFileSizeLimit &&) = delete;
+  auto operator=(ScopedFileSizeLimit &&) -> ScopedFileSizeLimit & = delete;
+
+  /// False when the limit could not be installed; the caller should skip.
+  [[nodiscard]] auto active() const -> bool { return active_; }
+
+ private:
+  void (*previousHandler_)(int);
+  rlimit previous_{};
+  bool active_{false};
+};
+#endif
+
 }  // namespace
 
 // ---- parsePipelineCacheHeader ----------------------------------------------
@@ -315,6 +355,48 @@ TEST_CASE("defaultCacheDir returns the platform cache directory") {
 #endif
 }
 
+TEST_CASE("defaultCacheDir ignores locations that are not absolute paths") {
+  // A relative (or empty) value would resolve against the current working
+  // directory, which is whatever directory the program was started in — not a
+  // per-user cache. Such a value must be treated as unset, never returned.
+#if defined(_WIN32)
+  {
+    const ScopedEnvVar relative("LOCALAPPDATA", std::string("AppData/Local"));
+    CHECK_FALSE(vkutil::defaultCacheDir().has_value());
+  }
+#elif defined(__APPLE__)
+  {
+    const ScopedEnvVar relative("HOME", std::string("Users/test"));
+    CHECK_FALSE(vkutil::defaultCacheDir().has_value());
+  }
+  {
+    const ScopedEnvVar empty("HOME", std::string(""));
+    CHECK_FALSE(vkutil::defaultCacheDir().has_value());
+  }
+#else
+  // The XDG base-directory spec: a relative XDG_CACHE_HOME is invalid and
+  // must be ignored, so the documented fallback ($HOME/.cache) applies.
+  {
+    const ScopedEnvVar relativeXdg("XDG_CACHE_HOME", std::string("cache"));
+    const ScopedEnvVar home("HOME", std::string("/home/test"));
+    const auto dir = vkutil::defaultCacheDir();
+    REQUIRE(dir.has_value());
+    CHECK(*dir == fs::path("/home/test") / ".cache");
+  }
+  // A relative or empty HOME is no better.
+  {
+    const ScopedEnvVar noXdg("XDG_CACHE_HOME", std::nullopt);
+    const ScopedEnvVar relativeHome("HOME", std::string("home/test"));
+    CHECK_FALSE(vkutil::defaultCacheDir().has_value());
+  }
+  {
+    const ScopedEnvVar noXdg("XDG_CACHE_HOME", std::nullopt);
+    const ScopedEnvVar emptyHome("HOME", std::string(""));
+    CHECK_FALSE(vkutil::defaultCacheDir().has_value());
+  }
+#endif
+}
+
 TEST_CASE("defaultPipelineCachePath namespaces the file by app name") {
 #if defined(_WIN32)
   const ScopedEnvVar env("LOCALAPPDATA",
@@ -330,15 +412,20 @@ TEST_CASE("defaultPipelineCachePath namespaces the file by app name") {
 #endif
 
   const auto path = vkutil::defaultPipelineCachePath("My App 1.0");
-  CHECK(path == expectedDir / "My App 1.0" / "pipeline_cache.bin");
-  CHECK(path.parent_path().filename() == "My App 1.0");
-  CHECK(path.filename() == "pipeline_cache.bin");
+  REQUIRE(path.has_value());
+  CHECK(*path == expectedDir / "My App 1.0" / "pipeline_cache.bin");
+  CHECK(path->parent_path().filename() == "My App 1.0");
+  CHECK(path->filename() == "pipeline_cache.bin");
 }
 
-TEST_CASE("defaultPipelineCachePath keeps the app namespace in the fallback") {
-  // No platform cache location: the documented fallback is
-  // <cwd>/<appName>/pipeline_cache.bin — the app-name segment is what stops two
-  // apps started from the same directory from sharing one cache file.
+TEST_CASE(
+    "defaultPipelineCachePath reports no path without a per-user cache "
+    "directory") {
+  // No platform cache location: the documented answer is "no path", so the
+  // caller runs without persistence. There is deliberately no fallback to the
+  // current working directory — the blob loaded from the cache file is handed
+  // to the driver, and the directory a program was started in is not
+  // necessarily the user's own.
 #if defined(_WIN32)
   const ScopedEnvVar env("LOCALAPPDATA", std::nullopt);
 #elif defined(__APPLE__)
@@ -348,13 +435,14 @@ TEST_CASE("defaultPipelineCachePath keeps the app namespace in the fallback") {
   const ScopedEnvVar home("HOME", std::nullopt);
 #endif
 
+  // Run from a scratch directory so a regression that reintroduces the
+  // fallback is caught by the directory staying empty, not just by the
+  // optional's state.
   const TempDir tmp;
   const ScopedCurrentPath cwd(tmp.path());
 
-  const auto path = vkutil::defaultPipelineCachePath("MyApp");
-  CHECK(path.filename() == "pipeline_cache.bin");
-  CHECK(path.parent_path().filename() == "MyApp");
-  CHECK(path.parent_path().parent_path() == fs::current_path());
+  CHECK_FALSE(vkutil::defaultPipelineCachePath("MyApp").has_value());
+  CHECK(fs::is_empty(tmp.path()));
 }
 
 // ---- readFileFully / writeFileAtomically -----------------------------------
@@ -401,8 +489,9 @@ TEST_CASE("writeFileAtomically replaces an existing file and leaves no temp") {
 }
 
 TEST_CASE("writeFileAtomically handles a bare relative path") {
-  // Regression guard for the no-platform-cache-dir fallback, which returns
-  // exactly "pipeline_cache.bin" — a path whose parent_path() is EMPTY.
+  // A caller may hand writeFileAtomically a bare filename it derived itself —
+  // a path whose parent_path() is EMPTY. (The library's own default path is
+  // always absolute; this is the public function's contract.)
   // fs::create_directories("") sets EINVAL on that empty path; the error_code
   // overload does not throw, so this must still write successfully rather than
   // aborting or losing the save. Run from a scratch dir so it lands somewhere
@@ -473,6 +562,45 @@ TEST_CASE("writeFileAtomically replaces the contents completely") {
   CHECK(entries == 1);
 }
 
+TEST_CASE(
+    "writeFileAtomically reports a failed flush instead of publishing a "
+    "truncated file") {
+#if defined(_WIN32)
+  // No equivalent of RLIMIT_FSIZE to make a write fail on demand.
+  return;
+#else
+  // The blob is smaller than a stream buffer, so none of it reaches the OS
+  // until the stream is flushed when it is closed — which is where the size
+  // limit below makes the write fail. A writer that only checks the stream
+  // after write() (and lets the destructor close it) never sees that error: it
+  // goes on to rename a 16-byte file into place and reports success. A
+  // truncated cache with an intact header would then be handed to the driver
+  // on the next run.
+  const TempDir tmp;
+  const fs::path target = tmp.path() / "cache.bin";
+  const std::vector<std::byte> blob(256, std::byte{0x5A});
+
+  bool limited = false;
+  bool wrote = true;
+  {
+    const ScopedFileSizeLimit limit(16);
+    limited = limit.active();
+    if (limited) {
+      wrote = vkutil::writeFileAtomically(target, blob);
+    }
+  }
+  if (!limited) {
+    MESSAGE("could not lower RLIMIT_FSIZE; flush-failure assertion skipped");
+    return;
+  }
+
+  CHECK_FALSE(wrote);
+  CHECK_FALSE(fs::exists(target));  // nothing was published
+  // ...and the temp file was cleaned up rather than left behind.
+  CHECK(fs::is_empty(tmp.path()));
+#endif
+}
+
 // ---- sweepStaleTemps -------------------------------------------------------
 
 TEST_CASE("sweepStaleTemps removes old temps and keeps recent ones") {
@@ -535,9 +663,10 @@ TEST_CASE("PipelineCacheStore load sweeps stale temp files beside the cache") {
 }
 
 TEST_CASE("PipelineCacheStore load sweeps CWD temps for a bare relative path") {
-  // Regression guard for the no-platform-cache fallback: a bare relative
-  // cache path has an empty parent_path(), yet its temp files still live in the
-  // current working directory and must be swept there.
+  // A store constructed on a bare relative path (one a caller derived itself;
+  // the library's default path is always absolute) has an empty parent_path(),
+  // yet its temp files still live in the current working directory and must be
+  // swept there.
   const TempDir tmp;
   const ScopedCurrentPath cwd(tmp.path());
   const fs::path stale = tmp.path() / "pipeline_cache.bin.tmp.4242";

@@ -1,5 +1,6 @@
 #include "VulkanRenderer.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -13,21 +14,20 @@
 
 using vkutil::vkCheck;
 
-VulkanRenderer::VulkanRenderer(GLFWwindow *window, PresentMode presentMode,
-                               uint32_t framesInFlight,
-                               SurfaceFormatPreference formatPreference,
-                               std::string_view appName)
+VulkanRenderer::VulkanRenderer(GLFWwindow *window, const RendererConfig &config)
     : window(window),
-      preferredPresentMode(presentMode),
-      framesInFlight(framesInFlight) {
+      preferredPresentMode(config.presentMode),
+      framesInFlight(config.framesInFlight),
+      imguiTextureSlots(config.imguiTextureSlots) {
   if (framesInFlight == 0) {
     throw std::invalid_argument("framesInFlight must be > 0");
   }
   try {
-    context = std::make_unique<VulkanContext>(
-        window, enableBestPracticesValidation, appName);
+    context =
+        std::make_unique<VulkanContext>(window, enableBestPracticesValidation,
+                                        config.appName, config.validation);
     swapchain = std::make_unique<Swapchain>(
-        *context, window, preferredPresentMode, formatPreference);
+        *context, window, preferredPresentMode, config.formatPreference);
     createCommandPool();
     createCommandBuffers();
     createSyncObjects();
@@ -130,56 +130,52 @@ void VulkanRenderer::destroyRenderFinishedSemaphores() {
   renderFinishedSemaphores.clear();
 }
 
-void VulkanRenderer::recreateImageAvailableSemaphores() {
-  for (auto &semaphore : imageAvailableSemaphores) {
-    if (semaphore != VK_NULL_HANDLE) {
-      vkDestroySemaphore(context->device, semaphore, nullptr);
-      semaphore = VK_NULL_HANDLE;
-    }
-  }
-
-  VkSemaphoreCreateInfo semaphoreInfo{};
-  semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-  for (auto &semaphore : imageAvailableSemaphores) {
-    VkSemaphore recreated = VK_NULL_HANDLE;
-    vkCheck(
-        vkCreateSemaphore(context->device, &semaphoreInfo, nullptr, &recreated),
-        "Failed to recreate image-available semaphore");
-    semaphore = recreated;
-  }
-}
-
 void VulkanRenderer::createImGui() {
-  // Pass the user's style + font callbacks into the constructor so they're
-  // re-applied if this runs again on a swap-chain rebuild (a
-  // format/image-count/ min-image-count change recreates the ImGui context,
-  // which would otherwise drop custom fonts and theme). The constructor does
-  // NOT initialise the ImGui backends: the initial manager is finalised by
-  // Application::run(), and a manager rebuilt here is finalised by
-  // recreateSwapChain() before the app's swap-chain-recreated callback runs.
-  //
-  // textureSlots caps how many user textures the ImGui Vulkan backend can hold
-  // at once: each ImGui_ImplVulkan_AddTexture call consumes one slot, plus one
-  // for the font atlas. Raise this if an app needs more (the backend-owned
-  // descriptor pool is sized from it).
-  //
+  // Built exactly once: the ImGui context lives as long as the renderer, and a
+  // swap-chain rebuild never recreates it (see recreateSwapChain). The
+  // constructor does NOT initialise the ImGui backends — finalizeInit() does,
+  // after the app has had the chance to configure ImGui.
+  ImGuiBackendInfo info{};
+  info.window = window;
+  info.apiVersion = context->instanceApiVersion;
+  info.instance = context->instance;
+  info.physicalDevice = context->physicalDevice;
+  info.device = context->device;
+  info.queueFamily = context->graphicsQueueFamily;
+  info.queue = context->graphicsQueue;
+  info.renderPass = swapchain->renderPass;
+  info.pipelineCache = context->pipelineCache;
+  // The backend asserts MinImageCount >= 2; it only uses the value for the
+  // swap chains of secondary (multi-viewport) windows.
+  info.minImageCount = std::max(swapchain->minImageCount, 2u);
+  // The backend writes each frame's vertices into the next of this many buffer
+  // sets, and grows — i.e. destroys and reallocates — a set that is too small.
+  // A set may therefore only come round again once the frame that last used it
+  // has finished on the GPU, and the only frames *known* to have finished are
+  // the ones whose fence drawFrame() has waited on: everything older than
+  // framesInFlight frames. So the ring must hold at least framesInFlight sets.
+  // Sizing it by the swap-chain image count alone (ImGui's usual convention)
+  // frees buffers still in use whenever framesInFlight exceeds the image
+  // count (VUID-vkDestroyBuffer-buffer-00922). The image count is kept as a
+  // floor only because the backend insists on ImageCount >= MinImageCount.
+  info.frameBufferSets =
+      std::max({static_cast<uint32_t>(swapchain->images.size()), framesInFlight,
+                info.minImageCount});
+  // Caps how many user textures the ImGui Vulkan backend can hold at once:
+  // each ImGui_ImplVulkan_AddTexture call consumes one slot (the font atlas
+  // gets its own on top). Set through ApplicationConfig::imguiTextureSlots.
+  info.textureSlots = imguiTextureSlots;
   // On an sRGB swap-chain ImGui's sRGB-authored colours would wash out, so tell
   // the manager to linearise the built-in theme to match the format.
-  const bool linearizeStyleColors =
-      vkutil::isSrgbFormat(swapchain->imageFormat);
-  imguiManager = std::make_unique<ImGuiManager>(
-      window, context->instanceApiVersion, context->instance,
-      context->physicalDevice, context->device, context->graphicsQueueFamily,
-      context->graphicsQueue, swapchain->renderPass, context->pipelineCache,
-      swapchain->minImageCount, static_cast<uint32_t>(swapchain->images.size()),
-      /*textureSlots=*/100u, styleCallback, linearizeStyleColors, fontCallback);
+  info.linearizeStyleColors = vkutil::isSrgbFormat(swapchain->imageFormat);
+
+  imguiManager = std::make_unique<ImGuiManager>(info);
 }
 
 void VulkanRenderer::finalizeInit() {
   // The ImGui context exists by now (createImGui() built it), but its backends
   // deliberately have not been initialised yet — see
-  // ImGuiManager::finalizeInit(). Application::run() calls this for the initial
-  // manager; recreateSwapChain() calls it for every rebuilt one.
+  // ImGuiManager::finalizeInit().
   if (imguiManager) {
     imguiManager->finalizeInit();
   }
@@ -188,9 +184,13 @@ void VulkanRenderer::finalizeInit() {
 void VulkanRenderer::setPresentMode(PresentMode mode) {
   if (mode == preferredPresentMode) return;
   preferredPresentMode = mode;
-  // Force a rebuild on the next frame. recreateSwapChain re-queries the
-  // surface and runs chooseSwapPresentMode with the new preference.
-  framebufferResized = true;
+  // Only rebuild when the swap-chain would actually come out different. A mode
+  // the surface doesn't offer resolves to FIFO, so e.g. Immediate -> Vsync on
+  // a surface without IMMEDIATE is the swap-chain we already have; rebuilding
+  // it would cost a device-wide wait and a full recreate for nothing.
+  if (swapchain->resolvePresentMode(mode) != swapchain->presentMode) {
+    rebuildRequested = true;
+  }
 }
 
 void VulkanRenderer::setUICallback(std::function<void()> callback) {
@@ -202,18 +202,12 @@ void VulkanRenderer::setRenderCallback(
   renderCallback = std::move(callback);
 }
 
-void VulkanRenderer::setStyleCallback(std::function<void()> callback) {
-  styleCallback = std::move(callback);
-  if (imguiManager) {
-    imguiManager->setStyleCallback(styleCallback);
-  }
+void VulkanRenderer::setStyleCallback(const std::function<void()> &callback) {
+  imguiManager->setStyleCallback(callback);
 }
 
-void VulkanRenderer::setFontCallback(std::function<void()> callback) {
-  fontCallback = std::move(callback);
-  if (imguiManager) {
-    imguiManager->setFontCallback(fontCallback);
-  }
+void VulkanRenderer::setFontCallback(const std::function<void()> &callback) {
+  imguiManager->setFontCallback(callback);
 }
 
 void VulkanRenderer::setSwapchainRecreatedCallback(
@@ -250,9 +244,11 @@ void VulkanRenderer::drawFrame() {
       imageAvailableSemaphores[currentFrame], VK_NULL_HANDLE, &imageIndex);
 
   if (result == VK_ERROR_OUT_OF_DATE_KHR) {
-    // Per spec the supplied semaphore is now indeterminate — flag it so
-    // recreateSwapChain rebuilds it instead of leaving a stale handle.
-    acquireSemaphoresInvalid = true;
+    // No image was acquired. The spec is explicit about the semaphore in that
+    // case — "If vkAcquireNextImageKHR does not successfully acquire an image,
+    // semaphore and fence are unaffected" — so it is still unsignaled with no
+    // pending operation and the next acquire simply reuses it. Rebuild and let
+    // the next drawFrame() start over.
     recreateSwapChain();
     return;
   }
@@ -260,7 +256,7 @@ void VulkanRenderer::drawFrame() {
     // The image was still acquired and the semaphore signaled, so finish the
     // frame with the suboptimal swapchain. Force a recreate after present so
     // we don't depend on the present call also reporting suboptimal.
-    framebufferResized = true;
+    rebuildRequested = true;
   } else if (result != VK_SUCCESS) {
     vkCheck(result, "Failed to acquire swap chain image");
   }
@@ -289,9 +285,10 @@ void VulkanRenderer::drawFrame() {
   renderPassInfo.clearValueCount = static_cast<uint32_t>(clearValues.size());
   renderPassInfo.pClearValues = clearValues.data();
 
-  // For imageless framebuffers, provide image views at begin time.
+  // For imageless framebuffers, provide image views at begin time. The depth
+  // attachment is the one image shared by every frame (see Swapchain).
   std::array imagelessAttachments = {swapchain->imageViews[imageIndex],
-                                     swapchain->depthImageViews[imageIndex]};
+                                     swapchain->depthImageView};
   VkRenderPassAttachmentBeginInfo attachmentBeginInfo{};
   if (context->useImagelessFramebuffer) {
     attachmentBeginInfo.sType =
@@ -381,9 +378,11 @@ void VulkanRenderer::drawFrame() {
 
   result = vkQueuePresentKHR(context->presentQueue, &presentInfo);
 
+  // rebuildRequested is left for recreateSwapChain() to clear: it does so only
+  // once it commits to rebuilding, so a rebuild it has to defer (minimized
+  // window) is retried on a later frame instead of being forgotten.
   if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR ||
-      framebufferResized) {
-    framebufferResized = false;
+      rebuildRequested) {
     recreateSwapChain();
   } else if (result != VK_SUCCESS) {
     vkCheck(result, "Failed to present swap chain image");
@@ -393,88 +392,63 @@ void VulkanRenderer::drawFrame() {
 }
 
 void VulkanRenderer::recreateSwapChain() {
-  // Per Vulkan spec, when vkAcquireNextImageKHR returns
-  // VK_ERROR_OUT_OF_DATE_KHR the supplied semaphore is left in an indeterminate
-  // state — it cannot be safely reused or waited on.  Destroy and recreate it
-  // now, before the 0×0 check (which would return early with the flag still
-  // set and the indeterminate semaphore still in the vector — the next
-  // vkAcquireNextImageKHR would use it again, violating
-  // VUID-vkAcquireNextImageKHR-semaphore-01782).
-  if (acquireSemaphoresInvalid) {
-    vkDeviceWaitIdle(context->device);
-    recreateImageAvailableSemaphores();
-    acquireSemaphoresInvalid = false;
-  }
-
   int width = 0;
   int height = 0;
   glfwGetFramebufferSize(window, &width, &height);
 
   // Defer recreation while the window is minimized (0×0 framebuffer).
-  // The resize callback will trigger another attempt when restored.
+  // rebuildRequested stays as it is, so a pending request (a present-mode
+  // change, say) is still honoured once the window is restored; the resize
+  // callback fires then as well.
   if (width == 0 || height == 0) return;
 
-  // Clear the resize signal now that we've committed to rebuilding. The
-  // 0×0 early-return above leaves it set so the next drawFrame retries the
-  // rebuild; clearing it here (rather than at the end) means a throw
-  // mid-rebuild won't leave a stale flag — though in practice we terminate
-  // on throw, so this is correctness-by-construction more than a real bug.
-  framebufferResized = false;
+  // Committed to rebuilding: clear the request now rather than at the end, so
+  // a throw mid-rebuild can't leave a stale flag behind.
+  rebuildRequested = false;
 
-  vkDeviceWaitIdle(context->device);
+  // Everything below destroys objects earlier frames may still reference, so
+  // a failed wait (device lost) must stop here rather than be ignored.
+  vkCheck(vkDeviceWaitIdle(context->device),
+          "Failed to wait for the device before rebuilding the swap chain");
 
   // Destroy old per-image render-finished semaphores. The helper clears the
   // vector immediately so a throw before recreation doesn't leave dangling
   // handles for the destructor to free a second time.
   destroyRenderFinishedSemaphores();
 
-  const uint32_t oldMinImageCount = swapchain->minImageCount;
-
   const Swapchain::RecreateResult res =
       swapchain->recreate(preferredPresentMode);
 
-  // ImGui's Vulkan backend pins the render pass, ImageCount and MinImageCount
-  // at init, and it treats a *changed* MinImageCount as unsupported
-  // (ImGui_ImplVulkan_SetMinImageCount fires IM_ASSERT(0) in the backend). So
-  // any of the three changing means teardown + rebuild; pure extent changes
-  // are fine. The old render pass (if any) is held by
-  // `res.oldRenderPassToDestroy` for us to destroy after ImGui is torn down.
-  // This flag is also reported to the app as
-  // SwapchainRecreateInfo::imguiContextRebuilt.
-  const bool needFullImGuiRebuild =
-      res.formatChanged || res.imageCountChanged ||
-      swapchain->minImageCount != oldMinImageCount;
-
-  if (needFullImGuiRebuild) {
-    imguiManager.reset();
-  }
-
+  // The old render pass (if the surface format changed) was handed back for us
+  // to destroy. Nothing needs it alive any more: a pipeline only requires a
+  // *compatible* render pass at draw time, not the one it was created with.
   if (res.oldRenderPassToDestroy != VK_NULL_HANDLE) {
     vkDestroyRenderPass(context->device, res.oldRenderPassToDestroy, nullptr);
   }
 
-  if (needFullImGuiRebuild) {
-    createImGui();
-    // The constructor only creates the ImGui context; its GLFW + Vulkan
-    // backends must be up before the next frame records ImGui draw data, and
-    // before the app callback below (which may re-register ImGui textures via
-    // ImGui_ImplVulkan_AddTexture). Finalise it here, while the device is idle
-    // and before the new callback data is published.
-    imguiManager->finalizeInit();
+  // ImGui survives every rebuild. Its backend pins nothing about our swap
+  // chain except the render pass its main pipeline was compiled against, so:
+  //   * extent / image-count / present-mode changes need no ImGui work at all
+  //     (the backend's "ImageCount" is only the size of its vertex-buffer
+  //     ring, see createImGui);
+  //   * a format change swaps that one pipeline.
+  // The context, fonts, style, window layout and every texture registered
+  // with ImGui_ImplVulkan_AddTexture are untouched either way.
+  if (res.formatChanged) {
+    imguiManager->setRenderPass(swapchain->renderPass,
+                                vkutil::isSrgbFormat(swapchain->imageFormat));
   }
 
   // Recreate per-image render-finished semaphores for the new swap chain
   createPerImageSemaphores();
 
-  // Notify the app last — all new swap-chain state is in place (including live
-  // ImGui backends when they were rebuilt) and the device is still idle
-  // (vkDeviceWaitIdle above, no work submitted since), so the callback can
-  // safely destroy and rebuild format-/extent-dependent pipelines and
-  // resources, and re-register ImGui textures when the context was rebuilt.
+  // Notify the app last — all new swap-chain state is in place and the device
+  // is still idle (vkDeviceWaitIdle above, no work submitted since), so the
+  // callback can safely destroy and rebuild format-/extent-dependent pipelines
+  // and resources.
   if (swapchainRecreatedCallback) {
     swapchainRecreatedCallback({.formatChanged = res.formatChanged,
                                 .imageCountChanged = res.imageCountChanged,
-                                .imguiContextRebuilt = needFullImGuiRebuild,
                                 .extent = swapchain->extent});
   }
 }

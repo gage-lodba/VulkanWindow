@@ -14,6 +14,7 @@
 #include <string_view>
 #include <utility>
 
+#include "GlfwError.h"
 #include "PipelineCacheStore.h"
 #include "VulkanSelectors.h"
 #include "VulkanUtils.h"
@@ -74,6 +75,33 @@ debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
   return VK_FALSE;
 }
 
+// Resolve ValidationMode to a yes/no once, at construction. `Default` defers
+// to VULKANWINDOW_VALIDATION when that is set to a non-empty value ("0"
+// disables, anything else enables) and otherwise to how this library was
+// compiled: on in a Debug build, off when NDEBUG is defined. Deciding this at
+// run time — rather than baking NDEBUG into the class — is what lets an
+// installed Release build of the library still be run under validation.
+auto resolveValidationRequested(ValidationMode mode) -> bool {
+  switch (mode) {
+    case ValidationMode::Enabled:
+      return true;
+    case ValidationMode::Disabled:
+      return false;
+    case ValidationMode::Default:
+      break;
+  }
+
+  if (const char *env = std::getenv("VULKANWINDOW_VALIDATION");
+      env != nullptr && env[0] != '\0') {
+    return env[0] != '0';
+  }
+#ifdef NDEBUG
+  return false;
+#else
+  return true;
+#endif
+}
+
 void fillDebugMessengerCreateInfo(VkDebugUtilsMessengerCreateInfoEXT &info) {
   info = {};
   info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
@@ -90,10 +118,12 @@ void fillDebugMessengerCreateInfo(VkDebugUtilsMessengerCreateInfoEXT &info) {
 
 VulkanContext::VulkanContext(GLFWwindow *window,
                              bool enableBestPracticesValidation,
-                             std::string_view appName)
+                             std::string_view appName,
+                             ValidationMode validation)
     : cacheName(vkutil::sanitizeCacheName(appName)),
       pipelineCacheFile(vkutil::defaultPipelineCachePath(cacheName)),
-      applicationName(appName) {
+      applicationName(appName),
+      validationRequested(resolveValidationRequested(validation)) {
   try {
     createInstance(enableBestPracticesValidation);
     setupDebugMessenger();
@@ -136,11 +166,11 @@ auto VulkanContext::checkValidationLayerSupport() const -> bool {
 }
 
 void VulkanContext::createInstance(bool enableBestPracticesValidationArg) {
-  // Decide once whether validation will actually be used. If a Debug build
-  // requested it but the system doesn't have VK_LAYER_KHRONOS_validation
-  // installed, warn and continue without it instead of fatally exiting.
-  validationLayersActive = enableValidationLayers;
-  if (enableValidationLayers && !checkValidationLayerSupport()) {
+  // Decide once whether validation will actually be used. If it was requested
+  // but the system doesn't have VK_LAYER_KHRONOS_validation installed, warn
+  // and continue without it instead of fatally exiting.
+  validationLayersActive = validationRequested;
+  if (validationRequested && !checkValidationLayerSupport()) {
     std::cerr << "Warning: VK_LAYER_KHRONOS_validation not available; "
                  "running without validation. Install your distro's Vulkan "
                  "validation-layer package to enable it.\n";
@@ -200,30 +230,6 @@ void VulkanContext::createInstance(bool enableBestPracticesValidationArg) {
   }
   appInfo.apiVersion = std::min(loaderVersion, VK_API_VERSION_1_3);
   instanceApiVersion = appInfo.apiVersion;
-
-  // vkGetPhysicalDeviceFeatures2 is core in 1.1+. On a 1.0 instance, the
-  // entry point isn't exported — but VK_KHR_get_physical_device_properties2
-  // provides the vkGetPhysicalDeviceFeatures2KHR alias. Probe for it so we
-  // don't have to silently disable 1.2/1.3 feature detection on legacy
-  // loaders.
-  getPhysicalDeviceFeatures2Available =
-      instanceApiVersion >= VK_API_VERSION_1_1;
-  needKHRFeatures2Loader = false;
-  if (!getPhysicalDeviceFeatures2Available) {
-    uint32_t extCount = 0;
-    vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
-    std::vector<VkExtensionProperties> instanceExts(extCount);
-    vkEnumerateInstanceExtensionProperties(nullptr, &extCount,
-                                           instanceExts.data());
-    for (const auto &e : instanceExts) {
-      if (std::string_view(e.extensionName) ==
-          VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) {
-        getPhysicalDeviceFeatures2Available = true;
-        needKHRFeatures2Loader = true;
-        break;
-      }
-    }
-  }
 
   // Probe for VK_KHR_portability_enumeration. A modern loader hides physical
   // devices that only implement the portability subset (notably MoltenVK on
@@ -321,8 +327,14 @@ void VulkanContext::createSurface(GLFWwindow *window) {
   // glfwCreateWindowSurface follows the Vulkan convention of leaving its
   // output undefined on failure; publish only on success.
   VkSurfaceKHR newSurface = VK_NULL_HANDLE;
-  vkCheck(glfwCreateWindowSurface(instance, window, nullptr, &newSurface),
-          "Failed to create window surface");
+  if (const VkResult result =
+          glfwCreateWindowSurface(instance, window, nullptr, &newSurface);
+      result != VK_SUCCESS) {
+    // GLFW keeps the platform-specific reason in its error state; include it.
+    throw std::runtime_error(vkutil::describeGlfwFailure(
+        std::string("Failed to create window surface: ") +
+        vkutil::vkResultString(result)));
+  }
   surface = newSurface;
 }
 
@@ -421,83 +433,42 @@ void VulkanContext::createLogicalDevice() {
     queueCreateInfos.push_back(queueCreateInfo);
   }
 
-  // Use the cached device properties (populated in pickPhysicalDevice) to
-  // conditionally enable 1.2 features.
+  // The cached device properties were populated in pickPhysicalDevice.
   deviceApiVersion = physicalDeviceProperties.apiVersion;
 
-  // features2 needs both the entry point reachable (1.1+ core OR the KHR
-  // alias from VK_KHR_get_physical_device_properties2 on a 1.0 instance,
-  // both flagged by getPhysicalDeviceFeatures2Available) AND a 1.1+ device
-  // that knows how to fill in the struct.
-  bool useFeatures2 = getPhysicalDeviceFeatures2Available &&
-                      deviceApiVersion >= VK_API_VERSION_1_1;
+  // The one optional feature the renderer uses is Vulkan 1.2's
+  // imagelessFramebuffer. VkPhysicalDeviceVulkan12Features may only be queried
+  // or chained when both the instance and the device are 1.2+: chaining a
+  // struct newer than either is a spec violation (and warns under validation).
+  const bool has12 = deviceApiVersion >= VK_API_VERSION_1_2 &&
+                     instanceApiVersion >= VK_API_VERSION_1_2;
 
-  // Always resolve via vkGetInstanceProcAddr instead of relying on the
-  // statically-linked symbol — that way a truly-1.0 loader (no
-  // vkGetPhysicalDeviceFeatures2 export at all) doesn't fail program load on
-  // an unresolved symbol. The core and KHR symbols share an ABI.
-  PFN_vkGetPhysicalDeviceFeatures2 getFeatures2Fn = nullptr;
-  if (useFeatures2) {
-    const char *symbol = needKHRFeatures2Loader
-                             ? "vkGetPhysicalDeviceFeatures2KHR"
-                             : "vkGetPhysicalDeviceFeatures2";
-    getFeatures2Fn = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
-        vkGetInstanceProcAddr(instance, symbol));
-    if (getFeatures2Fn == nullptr) {
-      useFeatures2 = false;
-    }
-  }
-
-  // The renderer currently uses the legacy render-pass + VkSubmitInfo path,
-  // so most 1.3 features stay disabled. The exception is
-  // pipelineCreationCacheControl, which lets us pass
-  // VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT to skip internal
-  // pipeline-cache locking on the render thread.
   VkPhysicalDeviceVulkan12Features features12{};
   features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
 
-  VkPhysicalDeviceVulkan13Features features13{};
-  features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-
-  // VkPhysicalDeviceVulkan12Features may only be chained when the device is
-  // 1.2+; VkPhysicalDeviceVulkan13Features needs 1.3+. Chaining a struct newer
-  // than the device's API version is a spec violation (and warns under
-  // validation), so gate each one. deviceIs13 implies deviceIs12.
-  const bool deviceIs12 = deviceApiVersion >= VK_API_VERSION_1_2 &&
-                          instanceApiVersion >= VK_API_VERSION_1_2;
-  const bool deviceIs13 = deviceApiVersion >= VK_API_VERSION_1_3 &&
-                          instanceApiVersion >= VK_API_VERSION_1_3;
-  if (deviceIs13) {
-    features12.pNext = &features13;
-  }
-
   VkPhysicalDeviceFeatures2 features2{};
   features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-  if (deviceIs12) {
-    features2.pNext = &features12;
-  }
+  features2.pNext = &features12;
 
-  // Querying the 1.2/1.3 feature structs is only valid on a matching device.
-  if (useFeatures2 && deviceIs12) {
-    VkPhysicalDeviceVulkan12Features supported12{};
-    supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-    VkPhysicalDeviceVulkan13Features supported13{};
-    supported13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-    if (deviceIs13) {
-      supported12.pNext = &supported13;
-    }
+  bool chainFeatures2 = false;
+  if (has12) {
+    // Resolved through vkGetInstanceProcAddr instead of the statically linked
+    // symbol: a Vulkan 1.0 loader does not export vkGetPhysicalDeviceFeatures2
+    // at all, and referencing it directly would fail program load there even
+    // though this branch is never taken on such a loader.
+    const auto getFeatures2 =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+            vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2"));
+    if (getFeatures2 != nullptr) {
+      VkPhysicalDeviceVulkan12Features supported12{};
+      supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+      VkPhysicalDeviceFeatures2 supportedFeatures2{};
+      supportedFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+      supportedFeatures2.pNext = &supported12;
+      getFeatures2(physicalDevice, &supportedFeatures2);
 
-    VkPhysicalDeviceFeatures2 supportedFeatures2{};
-    supportedFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    supportedFeatures2.pNext = &supported12;
-    getFeatures2Fn(physicalDevice, &supportedFeatures2);
-
-    features12.imagelessFramebuffer = supported12.imagelessFramebuffer;
-    if (deviceIs13) {
-      features13.pipelineCreationCacheControl =
-          supported13.pipelineCreationCacheControl;
-      pipelineCacheExternallySyncSupported =
-          supported13.pipelineCreationCacheControl == VK_TRUE;
+      features12.imagelessFramebuffer = supported12.imagelessFramebuffer;
+      chainFeatures2 = true;
     }
   }
 
@@ -506,7 +477,7 @@ void VulkanContext::createLogicalDevice() {
   createInfo.queueCreateInfoCount =
       static_cast<uint32_t>(queueCreateInfos.size());
   createInfo.pQueueCreateInfos = queueCreateInfos.data();
-  if (useFeatures2) {
+  if (chainFeatures2) {
     createInfo.pNext = &features2;
   }
   // Build the enabled device-extension list. The Vulkan spec mandates that if a
@@ -569,33 +540,37 @@ void VulkanContext::createAllocator() {
 }
 
 void VulkanContext::createPipelineCache() {
+  // Deliberately NOT created with
+  // VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT: the handle is public
+  // (VulkanContext::pipelineCache) and apps are told to build their own
+  // pipelines against it, possibly from a loader thread. Skipping the driver's
+  // internal locking would turn that into a data race to save a mutex that is
+  // uncontended in the single-threaded case anyway.
   VkPipelineCacheCreateInfo cacheInfo{};
   cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-  // The pipeline cache is only ever touched from the main render thread —
-  // tell the driver to skip internal locking. The flag requires the 1.3
-  // pipelineCreationCacheControl feature; we only set it when that feature
-  // was enabled in createLogicalDevice.
-  if (pipelineCacheExternallySyncSupported) {
-    cacheInfo.flags = VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT;
+
+  // Load any existing cache from disk. The store owns the crash-safe write and
+  // the header validation; this only wraps the two Vulkan calls around it. A
+  // cache built for a different device or driver is rejected by the store
+  // rather than handed to the driver. With no per-user cache directory there
+  // is no file, and the cache simply starts empty.
+  std::optional<std::vector<std::byte>> cacheData;
+  if (pipelineCacheFile.has_value()) {
+    const vkutil::PipelineCacheStore store(*pipelineCacheFile);
+    // The device fingerprint this cache is valid for. Inlined at its single
+    // call site rather than kept as a private helper.
+    const vkutil::PipelineCacheIdentity deviceIdentity{
+        .vendorID = physicalDeviceProperties.vendorID,
+        .deviceID = physicalDeviceProperties.deviceID,
+        .pipelineCacheUUID = physicalDeviceProperties.pipelineCacheUUID,
+    };
+    cacheData = store.load(deviceIdentity);
   }
 
-  // Load any existing cache from disk. The store owns path derivation, the
-  // crash-safe write, and the header validation; this only wraps the two
-  // Vulkan calls around it. A cache built for a different device or driver is
-  // rejected by the store rather than handed to the driver.
-  const vkutil::PipelineCacheStore store(pipelineCacheFile);
-  // The device fingerprint this cache is valid for. Inlined at its single call
-  // site rather than kept as a private helper.
-  const vkutil::PipelineCacheIdentity deviceIdentity{
-      .vendorID = physicalDeviceProperties.vendorID,
-      .deviceID = physicalDeviceProperties.deviceID,
-      .pipelineCacheUUID = physicalDeviceProperties.pipelineCacheUUID,
-  };
   // vkCreatePipelineCache leaves its output undefined on failure, so create
   // into a local and publish to the member only on success.
   VkPipelineCache newPipelineCache = VK_NULL_HANDLE;
-  if (auto cacheData = store.load(deviceIdentity);
-      cacheData.has_value() && !cacheData->empty()) {
+  if (cacheData.has_value() && !cacheData->empty()) {
     cacheInfo.initialDataSize = cacheData->size();
     cacheInfo.pInitialData = cacheData->data();
 
@@ -625,6 +600,9 @@ void VulkanContext::createPipelineCache() {
 
 void VulkanContext::savePipelineCache() const {
   if (pipelineCache == VK_NULL_HANDLE) return;
+  // No per-user cache directory: nothing to persist to (see
+  // vkutil::defaultPipelineCachePath).
+  if (!pipelineCacheFile.has_value()) return;
 
   size_t cacheSize = 0;
   // On VK_ERROR_DEVICE_LOST (or any other failure) the size is undefined and
@@ -643,7 +621,7 @@ void VulkanContext::savePipelineCache() const {
     return;
   }
 
-  const vkutil::PipelineCacheStore store(pipelineCacheFile);
+  const vkutil::PipelineCacheStore store(*pipelineCacheFile);
   (void)store.save(cacheData);
 }
 
@@ -694,9 +672,8 @@ auto VulkanContext::getRequiredExtensions() const -> std::vector<const char *> {
     // GLFW returns null when it cannot determine the platform extensions (for
     // example if GLFW is not initialised). Formatting a vector from a null
     // range would be undefined behaviour, so fail loudly instead.
-    throw std::runtime_error(
-        "Failed to query required GLFW instance extensions; is GLFW "
-        "initialized?");
+    throw std::runtime_error(vkutil::describeGlfwFailure(
+        "Failed to query required GLFW instance extensions"));
   }
 
   std::vector<const char *> extensions(glfwExtensions,
@@ -707,14 +684,6 @@ auto VulkanContext::getRequiredExtensions() const -> std::vector<const char *> {
     if (validationFeaturesAvailable) {
       extensions.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
     }
-  }
-
-  // 1.0 loader path: enable the KHR alias so vkGetPhysicalDeviceFeatures2KHR
-  // is reachable. On a 1.1+ instance the core symbol is already exported and
-  // the extension must not be enabled (it's promoted to core).
-  if (needKHRFeatures2Loader) {
-    extensions.push_back(
-        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
   }
 
   // Required alongside the ENUMERATE_PORTABILITY instance flag so portability

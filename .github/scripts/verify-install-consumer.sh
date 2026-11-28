@@ -16,7 +16,8 @@
 #      the install rule (which is how a `PATTERN "*.h"` glob regression shows
 #      up),
 #   2. the exported package files and one library per exported target are in
-#      the prefix,
+#      the prefix, and the bundled Dear ImGui headers are exactly the ones whose
+#      implementations are compiled into the installed archive,
 #   3. a throwaway consumer project doing find_package(VulkanWindow CONFIG
 #      REQUIRED) + VulkanWindow::VulkanWindow configures, builds and runs. Its
 #      translation unit #includes every public header in the contract list, so a
@@ -46,10 +47,11 @@ fi
 INCLUDE_DIR="$PREFIX/include/VulkanWindow"
 
 # The public header contract: exactly what CMakeLists.txt's install(FILES ...)
-# list publishes. PipelineCacheStore.h and SwapchainRecreateInfo.h are part of
-# the public surface because installed headers include them (VulkanContext.h and
-# VulkanRenderer.h respectively): dropping either one breaks a consumer that
-# includes a header from this list.
+# list publishes. PipelineCacheStore.h is part of the public surface because an
+# installed header includes it (VulkanContext.h), and SwapchainRecreateInfo.h
+# because it defines the argument of Application::setSwapchainRecreatedCallback
+# (Application.h only forward-declares it): dropping either one breaks a
+# consumer that includes a header from this list.
 #
 # Keep this array in step with the install rule. A header added to the package
 # must be added here; otherwise the "unexpected header" check below reports it,
@@ -157,8 +159,11 @@ done
 
 # One library per exported target. The file name depends on the platform and
 # toolchain (libVulkanWindow.a on Linux, VulkanWindow.lib under MSVC), so accept
-# any of the usual names rather than hardcoding one.
-for stem in VulkanWindow imgui; do
+# any of the usual names rather than hardcoding one. The bundled Dear ImGui
+# target is exported as VulkanWindow::imgui but its archive is named
+# VulkanWindow_imgui, so that it cannot collide with another package's
+# libimgui in a shared prefix.
+for stem in VulkanWindow VulkanWindow_imgui; do
   library=""
   for name in "lib${stem}.a" "lib${stem}.so" "lib${stem}.dylib" \
               "${stem}.lib" "${stem}.dll" "lib${stem}.dll.a"; do
@@ -175,6 +180,48 @@ for stem in VulkanWindow imgui; do
     status=1
   fi
 done
+
+# A generic libimgui.a / imgui.lib must NOT be installed: that is the name other
+# Dear ImGui packages use, and two packages cannot both own it in one prefix.
+for name in libimgui.a libimgui.so libimgui.dylib imgui.lib; do
+  found="$(find "$PREFIX" -name "$name" -print -quit 2>/dev/null || true)"
+  if [ -n "$found" ]; then
+    echo "::error::generic Dear ImGui library name installed: ${found#"$PREFIX"/} (the bundled archive must be VulkanWindow_imgui)"
+    status=1
+  fi
+done
+
+# The bundled Dear ImGui headers: the core headers plus exactly the backends and
+# extras that are compiled into the archive. deps/ImGui carries some twenty
+# other backend headers; shipping those would advertise functions that do not
+# link.
+IMGUI_DIR="$INCLUDE_DIR/imgui"
+for header in imgui.h imconfig.h imgui_internal.h \
+              backends/imgui_impl_glfw.h backends/imgui_impl_vulkan.h \
+              misc/cpp/imgui_stdlib.h; do
+  if [ -f "$IMGUI_DIR/$header" ]; then
+    echo "found:     include/VulkanWindow/imgui/$header"
+  else
+    echo "::error::bundled Dear ImGui header not installed: include/VulkanWindow/imgui/$header"
+    status=1
+  fi
+done
+while IFS= read -r header; do
+  [ -n "$header" ] || continue
+  case "$header" in
+    imgui_impl_glfw.h | imgui_impl_vulkan.h) ;;
+    *)
+      echo "::error::Dear ImGui backend header installed without its implementation: include/VulkanWindow/imgui/backends/$header"
+      status=1
+      ;;
+  esac
+done < <(
+  cd "$IMGUI_DIR/backends" 2>/dev/null || exit 0
+  for f in *.h; do
+    [ -e "$f" ] && printf '%s\n' "$f"
+  done
+  exit 0
+)
 
 if [ "$status" -ne 0 ]; then
   echo "::error::installed package is incomplete — refusing to test a package that is missing files"
@@ -248,17 +295,21 @@ cat > "$CONSUMER_SRC/main.cpp" <<'CONSUMER_CPP'
 #include "VulkanUtils.h"
 
 // Bundled Dear ImGui: proves the imgui include directories and the installed
-// deps/ImGui layout resolve from the prefix.
+// deps/ImGui layout resolve from the prefix — the core header, the Vulkan
+// backend a consumer needs for ImGui_ImplVulkan_AddTexture, and imgui_stdlib.
 #include "imgui.h"
+#include "imgui_impl_vulkan.h"
+#include "imgui_stdlib.h"
 
 #include <cstdio>
 #include <string>
 
 int main() {
   // The link-level half of the test. Naming symbols defined in the installed
-  // archives forces object files out of libVulkanWindow.a and libimgui.a, so an
-  // export set that lost a link dependency — or an install rule that shipped no
-  // archive — fails here instead of passing a compile-only check.
+  // archives forces object files out of libVulkanWindow.a and the bundled
+  // Dear ImGui archive, so an export set that lost a link dependency — or an
+  // install rule that shipped no archive — fails here instead of passing a
+  // compile-only check.
   //
   // Both calls are pure: no Vulkan instance, device or window is created, so
   // the binary runs on a headless runner with no ICD and no display.
@@ -269,6 +320,8 @@ int main() {
   // Compile-time-only completeness checks: each public header must define the
   // complete types it promises, self-contained, from the installed tree.
   static_assert(sizeof(Application) > 0, "Application.h must provide a complete type");
+  static_assert(sizeof(ApplicationConfig) > 0,
+                "Application.h must provide ApplicationConfig");
   static_assert(sizeof(VulkanContext) > 0, "VulkanContext.h must provide a complete type");
   static_assert(sizeof(Swapchain) > 0, "Swapchain.h must provide a complete type");
   static_assert(sizeof(SwapchainRecreateInfo) > 0,
@@ -283,6 +336,7 @@ int main() {
   static_assert(sizeof(PresentMode) > 0, "RendererTypes.h must be self-contained");
   static_assert(sizeof(SurfaceFormatPreference) > 0,
                 "RendererTypes.h must be self-contained");
+  static_assert(sizeof(ValidationMode) > 0, "RendererTypes.h must be self-contained");
   static_assert(sizeof(vkutil::QueueFamilyIndices) > 0,
                 "VulkanUtils.h must be self-contained");
   return 0;

@@ -1,5 +1,6 @@
 #include "Application.h"
 
+#include "GlfwError.h"
 #include "VulkanRenderer.h"
 #include "Window.h"
 
@@ -10,15 +11,39 @@
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
-Application::Application() : Application(DEFAULT_WIDTH, DEFAULT_HEIGHT) {}
+namespace {
+
+// The positional constructor's arguments as an ApplicationConfig; every other
+// setting keeps its default.
+auto makeConfig(int width, int height, bool resizable, std::string_view title,
+                uint32_t framesInFlight,
+                SurfaceFormatPreference formatPreference) -> ApplicationConfig {
+  ApplicationConfig config;
+  config.width = width;
+  config.height = height;
+  config.resizable = resizable;
+  config.title = std::string(title);
+  config.framesInFlight = framesInFlight;
+  config.surfaceFormat = formatPreference;
+  return config;
+}
+
+}  // namespace
+
+Application::Application() : Application(ApplicationConfig{}) {}
 
 Application::Application(int width, int height, bool resizable,
                          std::string_view title, uint32_t framesInFlight,
-                         SurfaceFormatPreference formatPreference) {
-  if (width <= 0 || height <= 0) {
+                         SurfaceFormatPreference formatPreference)
+    : Application(makeConfig(width, height, resizable, title, framesInFlight,
+                             formatPreference)) {}
+
+Application::Application(const ApplicationConfig& config) {
+  if (config.width <= 0 || config.height <= 0) {
     throw std::invalid_argument("Application width/height must be > 0");
   }
 
@@ -28,11 +53,19 @@ Application::Application(int width, int height, bool resizable,
   // If Window or VulkanRenderer construction throws, our destructor will not
   // run, so we must release the GLFW refcount here to avoid leaking it.
   try {
-    window = std::make_unique<Window>(width, height, title, resizable);
+    window = std::make_unique<Window>(config.width, config.height, config.title,
+                                      config.resizable);
+
+    RendererConfig rendererConfig;
+    rendererConfig.presentMode = config.presentMode;
+    rendererConfig.framesInFlight = config.framesInFlight;
+    rendererConfig.formatPreference = config.surfaceFormat;
     // The title doubles as the per-app pipeline-cache namespace.
-    renderer = std::make_unique<VulkanRenderer>(
-        window->getGLFWWindow(), PresentMode::Vsync, framesInFlight,
-        formatPreference, title);
+    rendererConfig.appName = config.title;
+    rendererConfig.imguiTextureSlots = config.imguiTextureSlots;
+    rendererConfig.validation = config.validation;
+    renderer = std::make_unique<VulkanRenderer>(window->getGLFWWindow(),
+                                                rendererConfig);
   } catch (...) {
     renderer.reset();
     window.reset();
@@ -56,7 +89,8 @@ void Application::initGLFW() {
   std::scoped_lock lock(glfwInitMutex);
   if (glfwRefCount == 0) {
     if (!glfwInit()) {
-      throw std::runtime_error("Failed to initialize GLFW");
+      throw std::runtime_error(
+          vkutil::describeGlfwFailure("Failed to initialize GLFW"));
     }
   }
   ++glfwRefCount;
@@ -78,12 +112,12 @@ void Application::setRenderCallback(
   renderer->setRenderCallback(std::move(callback));
 }
 
-void Application::setStyleCallback(std::function<void()> callback) {
-  renderer->setStyleCallback(std::move(callback));
+void Application::setStyleCallback(const std::function<void()>& callback) {
+  renderer->setStyleCallback(callback);
 }
 
-void Application::setFontCallback(std::function<void()> callback) {
-  renderer->setFontCallback(std::move(callback));
+void Application::setFontCallback(const std::function<void()>& callback) {
+  renderer->setFontCallback(callback);
 }
 
 void Application::setSwapchainRecreatedCallback(
@@ -147,6 +181,8 @@ auto Application::getCurrentFrameIndex() const noexcept -> uint32_t {
   return renderer->getCurrentFrameIndex();
 }
 
+void Application::finalizeInit() { renderer->finalizeInit(); }
+
 void Application::run() {
   // Optional frame cap for headless / CI / benchmarking runs, where there is
   // no one to close the window. 0 (the default) means run until the window is
@@ -168,13 +204,13 @@ void Application::run() {
   }
   uint64_t framesRendered = 0;
 
-  // Finish ImGui initialisation now that the app has had its chance to call
-  // setStyleCallback / setFontCallback. Those callbacks cannot run during
-  // Application's construction (the app's code has not executed yet), and the
-  // style must be applied *before* ImGui's backends are initialised so any
-  // io.ConfigFlags it sets are in place for the first frame. Idempotent, so
-  // calling run() twice is harmless.
-  renderer->finalizeInit();
+  // Finish ImGui initialisation now that the app has had its chance to
+  // configure ImGui (setStyleCallback, or ImGui::GetIO() directly): the
+  // backends read io.ConfigFlags as they initialise, so they cannot be brought
+  // up during Application's construction. Idempotent — a no-op when the app
+  // already called finalizeInit() itself, or when run() is entered a second
+  // time.
+  finalizeInit();
 
   // Main application loop
   while (!window->shouldClose()) {

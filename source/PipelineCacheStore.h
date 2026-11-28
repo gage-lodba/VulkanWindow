@@ -62,8 +62,10 @@ struct PipelineCacheHeader {
 
 /// Directory used for this library's per-user cache files: %LOCALAPPDATA%,
 /// ~/Library/Caches, or $XDG_CACHE_HOME / ~/.cache depending on platform.
-/// Returns std::nullopt when no platform location can be determined, leaving
-/// the caller to decide on a fallback.
+/// Returns std::nullopt when no platform location can be determined: the
+/// variable is unset, empty, or not an absolute path (a relative value would
+/// resolve against the current working directory, which is not a per-user
+/// cache).
 [[nodiscard]] auto defaultCacheDir() -> std::optional<std::filesystem::path>;
 
 /// Path of the pipeline-cache file for `appName` under `dir`. `appName` is
@@ -72,21 +74,23 @@ struct PipelineCacheHeader {
                                        const std::string &appName)
     -> std::filesystem::path;
 
-/// Path of the pipeline-cache file for `appName` under defaultCacheDir(),
-/// falling back to `<current working directory>/<appName>/pipeline_cache.bin`
-/// when no platform cache location is available (the app-name segment keeps
-/// apps from sharing one file even in the fallback).
+/// Path of the pipeline-cache file for `appName` under defaultCacheDir(), or
+/// std::nullopt when there is no per-user cache location. There is
+/// deliberately no fallback to the current working directory: the blob read
+/// back is handed to the driver, so it must only come from a directory that
+/// belongs to the user. Without a path the caller runs without persistence.
 [[nodiscard]] auto defaultPipelineCachePath(const std::string &appName)
-    -> std::filesystem::path;
+    -> std::optional<std::filesystem::path>;
 
 /// Remove abandoned temp files (the "<name>.tmp.<pid>" siblings written by
 /// writeFileAtomically) left by a process killed between write and rename.
 /// Only removes temps older than `staleAfter` so a concurrently-running
 /// instance mid-write isn't disturbed. For a bare relative `target`
-/// (parent_path() empty) the temp files live beside it in the current working
-/// directory, so the sweep runs there instead of being skipped. Best-effort:
-/// every error is swallowed, and a missing/unreadable directory is not an
-/// error.
+/// (parent_path() empty — a path a caller derived itself; the library's own
+/// default path is always absolute) the temp files live beside it in the
+/// current working directory, so the sweep runs there instead of being
+/// skipped. Best-effort: every error is swallowed, and a missing/unreadable
+/// directory is not an error.
 void sweepStaleTemps(const std::filesystem::path &target,
                      std::chrono::seconds staleAfter = std::chrono::minutes(1));
 
@@ -102,8 +106,9 @@ void sweepStaleTemps(const std::filesystem::path &target,
 /// "Flush it to disk" is real on both platforms: fsync on POSIX and
 /// FlushFileBuffers via _commit on Windows. The parent directory entry is
 /// fsynced on POSIX; Windows relies on filesystem metadata journaling for the
-/// rename. If the file flush fails the temp file is removed and false is
-/// returned rather than publishing a blob of unknown durability.
+/// rename. If writing, closing or flushing the temp file fails, the temp file
+/// is removed and false is returned rather than publishing a truncated blob or
+/// one of unknown durability.
 ///
 /// That crash-safety guarantee is structural: it holds because the write goes
 /// to a temp file and is published by rename. It is deliberately NOT asserted

@@ -1,6 +1,5 @@
 .cache/
 .vscode/
-.claude/
 .idea/
 .DS_Store
 *.user
@@ -9,4 +8,3 @@ build-*/
 build-debug/
 CMakeUserPresets.json
 imgui.ini
-CLAUDE.md

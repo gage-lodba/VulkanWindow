@@ -4,7 +4,7 @@
 # 3.15), and target_link_options()/LINKER: below needs 3.13. Declaring less
 # only postpones the failure into one of those subdirectories' configure.
 cmake_minimum_required(VERSION 3.18)
-project(VulkanWindow VERSION 0.4.1)
+project(VulkanWindow VERSION 0.5.0)
 
 # True iff this CMakeLists is the top-level build, not a child of someone
 # else's add_subdirectory(). Used to gate settings that should only affect
@@ -34,7 +34,7 @@ option(VULKANWINDOW_BUILD_EXAMPLES
   "Build the example executables (needs glslc from the Vulkan SDK)"
   ${VULKANWINDOW_IS_TOP_LEVEL})
 option(VULKANWINDOW_BEST_PRACTICES
-  "Enable Vulkan best-practices validation in Debug builds"
+  "Add Vulkan best-practices checks whenever validation is active"
   OFF)
 # Off by default (even top-level) because the test target fetches doctest via
 # FetchContent — we don't want to force a network dependency on an ordinary
@@ -83,7 +83,13 @@ function(vulkanwindow_apply_project_warnings target)
 
   if(MSVC)
     # /W4 is the baseline warning level; /WX is the opt-in error upgrade.
-    target_compile_options(${target} PRIVATE /W4)
+    # /utf-8: the sources are UTF-8 (comments, and a few string literals such
+    # as window titles, contain non-ASCII characters). Without it MSVC decodes
+    # them in the machine's ANSI code page, which on a non-Western locale
+    # misreads those bytes — warning C4819 at best (an error under /WX), a
+    # mangled literal at worst. It also makes narrow string literals UTF-8 at
+    # run time, which is what GLFW expects for window titles.
+    target_compile_options(${target} PRIVATE /W4 /utf-8)
     if(VULKANWINDOW_WARNINGS_AS_ERRORS)
       target_compile_options(${target} PRIVATE /WX)
     endif()
@@ -133,9 +139,15 @@ endif()
 # GLFW — same story. With install ON we require find_package(glfw3); without,
 # we use the submodule. We only seed our preferred GLFW cache defaults when
 # GLFW isn't already a target *and* the values aren't already cached.
+#
+# 3.4 is the floor: the null-platform window tests use GLFW_PLATFORM_NULL,
+# glfwGetPlatform() and glfwPlatformSupported(), all introduced there, and the
+# library's own sources are written against the vendored 3.5.1. An unversioned
+# find_package() would accept a 3.3 package and fail only when the tests are
+# switched on.
 if(VULKANWINDOW_INSTALL)
   if(NOT TARGET glfw)
-    find_package(glfw3 CONFIG REQUIRED)
+    find_package(glfw3 3.4 CONFIG REQUIRED)
   endif()
 elseif(NOT TARGET glfw)
   set(GLFW_BUILD_DOCS OFF CACHE BOOL "")
@@ -197,6 +209,14 @@ if(NOT TARGET imgui)
   # Backends need GLFW headers and Vulkan; pinning these PUBLIC means
   # consumers linking imgui get the transitive deps for free.
   target_link_libraries(imgui PUBLIC glfw Vulkan::Vulkan)
+  # The target keeps its conventional name (`imgui`, exported as
+  # VulkanWindow::imgui), but the archive on disk does not: a bare libimgui.a /
+  # imgui.lib installed into a shared prefix collides with any other package
+  # that ships Dear ImGui there (distro and vcpkg packages use exactly that
+  # name), and this build is specific to us anyway — fixed backends, our
+  # imconfig. Consumers link the target, so the file name is not part of the
+  # interface.
+  set_target_properties(imgui PROPERTIES OUTPUT_NAME VulkanWindow_imgui)
 endif()
 
 # A parent-supplied imgui cannot be exported: install(TARGETS) rejects imported
@@ -218,6 +238,7 @@ endif()
 set(lib_sources
   source/Application.cpp
   source/Application.h
+  source/GlfwError.h
   source/ImGuiManager.cpp
   source/ImGuiManager.h
   source/PipelineCacheStore.cpp
@@ -260,9 +281,19 @@ target_sources(VulkanWindow PRIVATE ${lib_sources})
 target_include_directories(VulkanWindow PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/source>
   $<INSTALL_INTERFACE:include/VulkanWindow>)
-# Mark third-party VMA headers as SYSTEM to suppress warnings
+# Treat the VMA headers as SYSTEM so third-party code doesn't emit warnings
+# under our strict set (the vendored target is not IMPORTED, so CMake would
+# otherwise pass its include directory with a plain -I).
+#
+# The directories are taken from whichever GPUOpen::VulkanMemoryAllocator target
+# is actually in use — the vendored submodule, a parent project's target, or
+# the find_package()d one under VULKANWINDOW_INSTALL — never from a hard-coded
+# deps/ path. Hard-coding it made every build compile vma_impl.cpp against the
+# submodule's header whenever the submodule happened to be checked out, even
+# when a different VMA had been selected: the library then carried one VMA
+# version while its consumers were handed the headers of another.
 target_include_directories(VulkanWindow SYSTEM PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/deps/VulkanMemoryAllocator/include>)
+  $<BUILD_INTERFACE:$<TARGET_PROPERTY:GPUOpen::VulkanMemoryAllocator,INTERFACE_INCLUDE_DIRECTORIES>>)
 # imgui is named plainly only when we created the target: then it is part of
 # our export set and installed consumers must link it. A parent-supplied imgui
 # is build-tree-only for us — naming it in the install interface would make
@@ -286,8 +317,8 @@ target_compile_features(VulkanWindow PUBLIC cxx_std_20)
 # PRIVATE, so nothing here leaks into consumers of VulkanWindow::VulkanWindow.
 vulkanwindow_apply_project_warnings(VulkanWindow)
 
-# Optional best-practices validation (read by VulkanRenderer.h to enable
-# VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT in Debug builds).
+# Optional best-practices validation (read by VulkanRenderer.h to request
+# VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT whenever validation is on).
 if(VULKANWINDOW_BEST_PRACTICES)
   target_compile_definitions(VulkanWindow PRIVATE VULKAN_WINDOW_BEST_PRACTICES)
 endif()
@@ -361,7 +392,7 @@ endif()
 #   <prefix>/include/VulkanWindow/*.h          public headers
 #   <prefix>/include/VulkanWindow/imgui/...    Dear ImGui headers (bundled)
 #   <prefix>/lib/libVulkanWindow.a             static library
-#   <prefix>/lib/libimgui.a                    bundled imgui static library
+#   <prefix>/lib/libVulkanWindow_imgui.a       bundled imgui static library
 #                                              (only when we created the imgui
 #                                              target — VULKANWINDOW_OWNS_IMGUI)
 #   <prefix>/lib/cmake/VulkanWindow/...        package config files
@@ -422,17 +453,35 @@ if(VULKANWINDOW_INSTALL)
     source/VulkanUtils.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/VulkanWindow)
 
-  # Dear ImGui headers (matching the INSTALL_INTERFACE paths above). The
-  # examples/ exclusion matters: deps/ImGui/examples/ carries its own bundled
-  # copies of glfw3.h, uSynergy.h and friends, which are header-only demo
-  # scaffolding with no relation to this library. Without the exclusion they
-  # ship and, worse, put a second GLFW header inside an installed prefix.
+  # Dear ImGui headers (matching the INSTALL_INTERFACE paths above): exactly
+  # the headers of what the bundled archive contains.
+  #
+  # Core headers are the top-level deps/ImGui/*.h (imgui.h, imconfig.h,
+  # imgui_internal.h, imstb_*.h) — matched by pattern so a header a future
+  # ImGui adds next to them ships too, with every subdirectory excluded.
+  # deps/ImGui/examples/ in particular carries its own copies of glfw3.h and
+  # friends, which must never land in an installed prefix.
   install(DIRECTORY deps/ImGui/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/VulkanWindow/imgui
     FILES_MATCHING
       PATTERN "*.h"
-      PATTERN "backends/*.h"
-      PATTERN "examples" EXCLUDE)
+      PATTERN ".github" EXCLUDE
+      PATTERN "backends" EXCLUDE
+      PATTERN "docs" EXCLUDE
+      PATTERN "examples" EXCLUDE
+      PATTERN "misc" EXCLUDE)
+  # Backends and extras are listed one by one: only the GLFW and Vulkan
+  # backends and imgui_stdlib are compiled into the archive. deps/ImGui ships
+  # some twenty other backend headers (DirectX, SDL, Metal, ...) whose
+  # implementations are not in it, so installing those would advertise
+  # functions that fail to link.
+  install(FILES
+    deps/ImGui/backends/imgui_impl_glfw.h
+    deps/ImGui/backends/imgui_impl_vulkan.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/VulkanWindow/imgui/backends)
+  install(FILES
+    deps/ImGui/misc/cpp/imgui_stdlib.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/VulkanWindow/imgui/misc/cpp)
 
   # Export the targets into a file the consumer will include.
   install(EXPORT VulkanWindowTargets
